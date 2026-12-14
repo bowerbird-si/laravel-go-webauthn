@@ -1,12 +1,12 @@
 # laravel-go-webauthn
 
 <!-- kit:badges -->
-[![CI](https://img.shields.io/github/actions/workflow/status/bowerbird-si/laravel-go-webauthn/ci.yml?branch=main&style=flat&logo=githubactions&logoColor=white&label=CI)](https://github.com/bowerbird-si/laravel-go-webauthn/actions/workflows/ci.yml) [![status: pre-release](https://img.shields.io/badge/status-pre--release-orange?style=flat)](#status-and-licence) [![docs](https://img.shields.io/badge/docs-guide-blue?style=flat&logo=readthedocs)](https://github.com/bowerbird-si/laravel-go-webauthn/blob/main/docs/index.md) [![Go 1.27](https://img.shields.io/badge/Go-1.27-blue?style=flat&logo=go)](#compatibility) [![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue?style=flat)](LICENSE)
+[![CI](https://img.shields.io/github/actions/workflow/status/bowerbird-si/laravel-go-webauthn/ci.yml?branch=main&style=flat&logo=githubactions&logoColor=white&label=CI)](https://github.com/bowerbird-si/laravel-go-webauthn/actions/workflows/ci.yml) [![status: pre-release](https://img.shields.io/badge/status-pre--release-orange?style=flat)](#status-and-licence) [![docs](https://img.shields.io/badge/docs-guide-blue?style=flat&logo=readthedocs)](https://oss.bowerbird.si/go-webauthn/) [![Go 1.27](https://img.shields.io/badge/Go-1.27-blue?style=flat&logo=go)](#compatibility) [![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue?style=flat)](LICENSE)
 <!-- /kit:badges -->
 
-W3C WebAuthn and FIDO2 passkey registration and authentication backed by go-webauthn for Laravel for Go.
+W3C WebAuthn and FIDO2 passkey registration and authentication backed by [`github.com/go-webauthn/webauthn`](https://github.com/go-webauthn/webauthn) for Laravel for Go and standalone Go services.
 
-**Status:** in development, not released yet.
+Passkey registration validates the challenge, origin, relying-party ID SHA-256 hash, UP and UV flags, credential exclusion list, credential type (`"public-key"`), same-origin policy (`crossOrigin` and `topOrigin`), and attested COSE public key structure (`attestation: none` by default, so hardware authenticator provenance is not asserted). Authentication verifies the COSE public key signature over `authData || SHA-256(clientDataJSON)` alongside challenge, origin, RP ID hash, UP/UV flags, same-origin policy, backup eligibility/state invariants, and fail-closed monotonic signature counters. Stateful `Begin*`/`Finish*` methods atomically consume single-use challenges via `ChallengeStore`, whereas `Start*Stateless`/`Verify*Stateless` callers own persistence, single-use removal, and expiry. There is no unverified `clientDataJSON`-only fallback.
 
 ## Quick start
 
@@ -19,22 +19,64 @@ package webauthn_test
 
 import (
 	"fmt"
+	"log"
+
+	"github.com/google/uuid"
 
 	"github.com/bowerbird-si/laravel-go-webauthn"
 )
 
 // The quick start: the README shows this example, and CI runs it.
 func Example() {
-	fmt.Println(webauthn.Version != "")
-	// Output: true
+	cfg, err := webauthn.NewConfig(
+		"example.com",
+		"https://example.com",
+		webauthn.WithRPName("Example"),
+	)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	service, err := webauthn.NewService(cfg)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	start, err := service.BeginRegistration(uuid.New(), "alice", "Alice", nil)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	// Bind start.ChallengeID to the authenticated browser session and return
+	// start.Options to navigator.credentials.create().
+	fmt.Println(start.Options.Response.RelyingParty.ID, len(start.ChallengeID.Value()))
+	// Output: example.com 43
 }
 ```
 
-The same code is in [`example_test.go`](example_test.go); CI compiles it, and runs it when it has an `// Output:` line.
+The same code is in [`example_test.go`](example_test.go); CI compiles and runs it. For Laravel for Go 0.3 route registration, bounded request middleware (`laravelwebauthn.Middleware`), and `WEBAUTHN_*` environment configuration, see [`laravelwebauthn/example_test.go`](laravelwebauthn/example_test.go) and [Getting started](https://oss.bowerbird.si/go-webauthn/docs/getting-started/).
 
-## Installation and configuration
+> **Production note:** Before deploying, authenticate registration endpoints, bind `challenge_id` to the initiating browser session, use a shared atomic `ChallengeStore` across multiple processes, and persist passkeys and updated counters in a database transaction; see [Security](https://oss.bowerbird.si/go-webauthn/docs/security/).
 
-See the [guide](https://github.com/bowerbird-si/laravel-go-webauthn/blob/main/docs/index.md).
+## Differences from the Rust package
+
+This module mirrors the security contract, JSON wire shapes, error strings, and HTTP status mappings of [`bowerbird-si/laravel-rust-webauthn`](https://github.com/bowerbird-si/laravel-rust-webauthn) while using idiomatic Go patterns:
+
+- Backed by `github.com/go-webauthn/webauthn` v0.18.2 (BSD-3-Clause) instead of `webauthn-rs` 0.6 (MPL-2.0), with fail-closed counter monotonicity and server-side `excludeCredentials` enforcement in `Service`.
+- Split into a framework-free root package (`webauthn`, `GOARCH=386`-compatible) and a Laravel for Go 0.3 subpackage (`laravelwebauthn`) instead of a Cargo feature flag.
+- Uses `laravelwebauthn.Middleware` ahead of Laravel for Go's automatic `ParseInput`, reads `WEBAUTHN_*` environment variables, and refuses `AllowInsecureLocalhost` in `APP_ENV=production`.
+- Accepts raw browser credential JSON (`[]byte` / `json.RawMessage`), exposes Go sentinel errors (`webauthn.Err*`), and returns `(changed, matched)` from `VerifiedAssertion.ApplyTo`.
+
+See [Differences from the Rust package](https://oss.bowerbird.si/go-webauthn/docs/differences-from-rust/) for the full comparison table.
+
+## Documentation
+
+- [Getting started](https://oss.bowerbird.si/go-webauthn/docs/getting-started/) — installation, environment variables, relying-party setup, and Laravel for Go 0.3 routes
+- [Cookbook](https://oss.bowerbird.si/go-webauthn/docs/cookbook/) — known-user login, discoverable passkeys, stateless ceremonies, custom body caps, and standalone usage
+- [Differences from the Rust package](https://oss.bowerbird.si/go-webauthn/docs/differences-from-rust/) — full API and behaviour comparison with `laravel-rust-webauthn`
+- [Security](https://oss.bowerbird.si/go-webauthn/docs/security/) — trust boundaries, session binding, counter updates, and multi-process stores
+- [Threat model](design/threat-model.md) — assets, controls, and fuzzing targets
+- [Troubleshooting](https://oss.bowerbird.si/go-webauthn/docs/troubleshooting/) — configuration, replay, expiry, and HTTP status fixes
 
 ## Compatibility
 
@@ -45,7 +87,7 @@ See the [guide](https://github.com/bowerbird-si/laravel-go-webauthn/blob/main/do
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-29 tests · 4 fuzz targets (counted by `kit readme`)
+30 tests · 4 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->
@@ -63,7 +105,7 @@ sure, open an issue first.
 
 ## Credits
 
-Built for Laravel for Go.
+Built for Laravel for Go on top of [`github.com/go-webauthn/webauthn`](https://github.com/go-webauthn/webauthn) (BSD-3-Clause; see [NOTICE](NOTICE)). Go twin of [`bowerbird-si/laravel-rust-webauthn`](https://github.com/bowerbird-si/laravel-rust-webauthn).
 
 ## Status and licence
 

@@ -1,0 +1,77 @@
+tagline = "W3C WebAuthn and FIDO2 passkey registration and authentication backed by go-webauthn for Laravel for Go."
+lead = "Verifies passkey registrations and COSE authentication assertions with fail-closed monotonic signature counters, strict same-origin checks, atomic single-use challenge storage, and bounded Laravel for Go 0.3 HTTP middleware."
+install = "go get github.com/bowerbird-si/laravel-go-webauthn"
+
+[[feature]]
+title = "COSE verification backed by go-webauthn"
+text = "Validates challenges, origins, RP ID hashes, UP/UV flags, attested COSE public keys, backup flags, and ECDSA/COSE assertion signatures with no unverified fallback."
+
+[[feature]]
+title = "Fail-closed counter and exclusion checks"
+text = "Rejects non-zero signature counter rollback or reuse instead of issuing a warning, and rejects newly registered credentials whose ID appears in excludeCredentials."
+
+[[feature]]
+title = "Strict same-origin enforcement"
+text = "Rejects crossOrigin: true, any non-null topOrigin (including empty strings), duplicate clientDataJSON keys, and non-public-key credential types on every ceremony."
+
+[[feature]]
+title = "Atomic single-use challenge store"
+text = "Generates 32-byte crypto/rand ChallengeID tokens with redacted fmt and slog output, enforces exclusive TTL expiry, and consumes challenges before verification."
+
+[[feature]]
+title = "Bounded Laravel for Go middleware"
+text = "laravelwebauthn.Middleware caps WebAuthn request bodies incrementally before ParseInput, rejects HTTP trailers and trailing JSON, and emits Cache-Control: no-store."
+
+[[feature]]
+title = "Framework-free core package"
+text = "Import the root webauthn package in any Go service with no go.laravel.com dependency and full GOARCH=386 compatibility."
+
+[[example]]
+title = "Start and finish registration in Laravel for Go"
+text = "Register laravelwebauthn.New(), attach laravelwebauthn.Middleware(), and decode bounded JSON payloads."
+lang = "go"
+code = '''
+webauthnRoutes := route.Middleware(laravelwebauthn.Middleware())
+webauthnRoutes.Post("/webauthn/register/start", func(r *web.Request) *web.Response {
+	start, err := laravelwebauthn.From(r).BeginRegistration(userID, "alice", "Alice", nil)
+	if err != nil {
+		return laravelwebauthn.ErrorResponse(err)
+	}
+	return laravelwebauthn.ChallengeJSONResponse(start)
+})
+'''
+
+[[example]]
+title = "Discoverable passkey sign-in"
+text = "Start conditional autofill assertions and resolve (userID, credentialID) from trusted storage."
+lang = "go"
+code = '''
+start, err := service.BeginDiscoverableAuthentication()
+if err != nil {
+	return err
+}
+assertion, err := service.FinishDiscoverableAuthentication(
+	start.ChallengeID,
+	credentialJSON,
+	func(userID uuid.UUID, credID []byte) (webauthn.Passkey, bool) {
+		return lookupPasskey(userID, credID)
+	},
+)
+'''
+
+[[example]]
+title = "Configure a standalone verifier"
+text = "Build a validated Config and Service without importing go.laravel.com."
+lang = "go"
+code = '''
+cfg, err := webauthn.NewConfig(
+	"example.com",
+	"https://example.com",
+	webauthn.WithRPName("Example"),
+	webauthn.WithChallengeTTL(120*time.Second),
+)
+if err != nil {
+	return err
+}
+service, err := webauthn.NewService(cfg)
+'''
