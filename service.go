@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"math/big"
 	"slices"
 	"time"
 	"unicode/utf8"
@@ -408,10 +409,10 @@ func (s *Service) VerifyRegistrationStateless(
 		return Passkey{}, ErrVerificationFailed
 	}
 
-	// Validate key-specific COSE parameters (curve points, RSA modulus/exponent,
-	// OKP key length, etc.) even when attestation is "none".
-	if parsedKey, err := webauthncose.ParsePublicKey(cred.PublicKey); err != nil || parsedKey == nil {
-		return Passkey{}, ErrVerificationFailed
+	// Validate key-specific COSE parameters and key-type/algorithm compatibility
+	// (including Go's >=1024-bit RSA minimum) even when attestation is "none".
+	if err := validateRegisteredCOSEPublicKey(cred.PublicKey); err != nil {
+		return Passkey{}, err
 	}
 
 	for _, excludedID := range state.excludedCredentialIDs {
@@ -487,13 +488,11 @@ func (s *Service) VerifyAuthenticationStateless(
 		return VerifiedAssertion{}, err
 	}
 
-	if userID != nil {
-		if len(parsed.Response.UserHandle) > 0 && !bytes.Equal(parsed.Response.UserHandle, userID[:]) {
-			return VerifiedAssertion{}, ErrVerificationFailed
-		}
-		if emptyHandle, err := hasEmptyUserHandle(responseJSON); err != nil || emptyHandle {
-			return VerifiedAssertion{}, ErrVerificationFailed
-		}
+	if userID != nil && len(parsed.Response.UserHandle) > 0 && !bytes.Equal(parsed.Response.UserHandle, userID[:]) {
+		return VerifiedAssertion{}, ErrVerificationFailed
+	}
+	if emptyHandle, err := hasEmptyUserHandle(responseJSON); err != nil || emptyHandle {
+		return VerifiedAssertion{}, ErrVerificationFailed
 	}
 
 	gwCreds := make([]gw.Credential, len(state.credentials))
@@ -788,6 +787,37 @@ func (u userAdapter) WebAuthnID() []byte                   { return u.id }
 func (u userAdapter) WebAuthnName() string                 { return u.name }
 func (u userAdapter) WebAuthnDisplayName() string          { return u.displayName }
 func (u userAdapter) WebAuthnCredentials() []gw.Credential { return u.creds }
+
+func validateRegisteredCOSEPublicKey(keyBytes []byte) error {
+	parsedKey, err := webauthncose.ParsePublicKey(keyBytes)
+	if err != nil || parsedKey == nil {
+		return ErrVerificationFailed
+	}
+	switch k := parsedKey.(type) {
+	case webauthncose.RSAPublicKeyData:
+		switch webauthncose.COSEAlgorithmIdentifier(k.Algorithm) {
+		case webauthncose.AlgPS256, webauthncose.AlgPS384, webauthncose.AlgPS512,
+			webauthncose.AlgRS1, webauthncose.AlgRS256, webauthncose.AlgRS384, webauthncose.AlgRS512:
+		default:
+			return ErrVerificationFailed
+		}
+		// Match Go crypto/rsa's minimum modulus size so registered keys are usable at sign-in.
+		if new(big.Int).SetBytes(k.Modulus).BitLen() < 1024 {
+			return ErrVerificationFailed
+		}
+	case webauthncose.EC2PublicKeyData:
+		switch webauthncose.COSEAlgorithmIdentifier(k.Algorithm) {
+		case webauthncose.AlgES256, webauthncose.AlgES384, webauthncose.AlgES512, webauthncose.AlgES256K:
+		default:
+			return ErrVerificationFailed
+		}
+	case webauthncose.OKPPublicKeyData:
+		if webauthncose.COSEAlgorithmIdentifier(k.Algorithm) != webauthncose.AlgEdDSA {
+			return ErrVerificationFailed
+		}
+	}
+	return nil
+}
 
 // hasEmptyUserHandle reports whether the assertion JSON carries an explicit
 // non-null empty string "" for response.userHandle. Omitted or null userHandle

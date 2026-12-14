@@ -752,6 +752,16 @@ func TestRealHTTP11ChunkedTrailersRejected(t *testing.T) {
 	if resp := sendRawHTTP(clean); resp.StatusCode != http.StatusOK || resp.Header.Get("Cache-Control") != "no-store" {
 		t.Fatalf("clean chunked = (%d, %q), want (200, no-store)", resp.StatusCode, resp.Header.Get("Cache-Control"))
 	}
+
+	// Bodyless non-chunked request carrying a declared Trailer header is also rejected immediately.
+	bodylessTrailer := "POST /api/echo HTTP/1.1\r\n" +
+		"Host: example.com\r\n" +
+		"Trailer: X-Test-Trailer\r\n" +
+		"Content-Length: 0\r\n" +
+		"Connection: close\r\n\r\n"
+	if resp := sendRawHTTP(bodylessTrailer); resp.StatusCode != http.StatusBadRequest || resp.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("bodyless declared trailer = (%d, %q), want (400, no-store)", resp.StatusCode, resp.Header.Get("Cache-Control"))
+	}
 }
 
 func TestProductionRejectsInjectedInsecureOrZeroService(t *testing.T) {
@@ -851,17 +861,21 @@ func TestMiddlewareOverwritesCacheControlAndSyncsLimitWithReadRequestJSON(t *tes
 }
 
 func TestIntegerTTLOverflowRejected(t *testing.T) {
-	_, err := laravel.New(laravel.Options{
-		Env: config.NewEnv(map[string]string{
-			"APP_ENV":                "testing",
-			"APP_KEY":                "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-			"WEBAUTHN_RP_ID":         "example.com",
-			"WEBAUTHN_RP_ORIGIN":     "https://example.com",
-			"WEBAUTHN_CHALLENGE_TTL": "9223372036854775807",
-		}),
-		Packages: []laravel.Package{laravelwebauthn.New()},
-	})
-	if err == nil {
-		t.Fatal("expected overflowing integer WEBAUTHN_CHALLENGE_TTL to fail startup")
+	// 36028797018964028 * 1e9 wraps in signed 64-bit arithmetic to exactly 60s
+	// (which is inside the valid 30s..=900s TTL range) without the pre-multiply overflow guard.
+	for _, rawTTL := range []string{"36028797018964028", "9223372036854775807"} {
+		_, err := laravel.New(laravel.Options{
+			Env: config.NewEnv(map[string]string{
+				"APP_ENV":                "testing",
+				"APP_KEY":                "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+				"WEBAUTHN_RP_ID":         "example.com",
+				"WEBAUTHN_RP_ORIGIN":     "https://example.com",
+				"WEBAUTHN_CHALLENGE_TTL": rawTTL,
+			}),
+			Packages: []laravel.Package{laravelwebauthn.New()},
+		})
+		if err == nil {
+			t.Fatalf("expected overflowing integer WEBAUTHN_CHALLENGE_TTL=%s to fail startup", rawTTL)
+		}
 	}
 }

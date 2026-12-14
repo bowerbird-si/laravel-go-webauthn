@@ -2,13 +2,16 @@ package webauthn_test
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"math"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/google/uuid"
 
 	"github.com/bowerbird-si/laravel-go-webauthn"
@@ -16,9 +19,97 @@ import (
 )
 
 const (
-	fuzzFirstID  = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-	fuzzSecondID = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"
+	fuzzFirstID       = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+	fuzzSecondID      = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"
+	fuzzChallengeText = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 )
+
+var (
+	fuzzUserID    = uuid.MustParse("11111111-2222-3333-4444-555555555555")
+	fuzzChallenge = make([]byte, 32)
+)
+
+// deterministicRegistrationFixture builds a cross-process stable RegistrationState
+// and matching valid registration payload so fuzz workers verify the same challenge.
+func deterministicRegistrationFixture(t testing.TB, svc *webauthn.Service) (webauthn.RegistrationState, []byte) {
+	t.Helper()
+	opts, state, err := svc.StartRegistrationStateless(fuzzUserID, "alice", "Alice", nil)
+	if err != nil {
+		t.Fatalf("StartRegistrationStateless: %v", err)
+	}
+	rawState, err := json.Marshal(state)
+	if err != nil {
+		t.Fatalf("marshal RegistrationState: %v", err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(rawState, &doc); err != nil {
+		t.Fatalf("unmarshal RegistrationState map: %v", err)
+	}
+	doc["session"].(map[string]any)["challenge"] = fuzzChallengeText
+	stableRaw, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatalf("remarshal RegistrationState: %v", err)
+	}
+	var stableState webauthn.RegistrationState
+	if err := json.Unmarshal(stableRaw, &stableState); err != nil {
+		t.Fatalf("unmarshal stable RegistrationState: %v", err)
+	}
+
+	opts.Response.Challenge = protocol.URLEncodedBase64(fuzzChallenge)
+	validReg := testauth.New(1).Register(opts)
+	return stableState, validReg
+}
+
+func deterministicAuthFixtures(t testing.TB, svc *webauthn.Service) (webauthn.Passkey, webauthn.AuthenticationState, []byte, webauthn.DiscoverableState, []byte) {
+	t.Helper()
+	regState, validReg := deterministicRegistrationFixture(t, svc)
+	passkey, err := svc.VerifyRegistrationStateless(validReg, regState)
+	if err != nil {
+		t.Fatalf("VerifyRegistrationStateless(seed): %v", err)
+	}
+
+	auth := testauth.New(1)
+	// Seed authenticator's userHandle to match fuzzUserID.
+	regOpts, _, err := svc.StartRegistrationStateless(fuzzUserID, "alice", "Alice", nil)
+	if err != nil {
+		t.Fatalf("StartRegistrationStateless(handle): %v", err)
+	}
+	_ = auth.Register(regOpts)
+
+	authOpts, authState, err := svc.StartAuthenticationStateless([]webauthn.Passkey{passkey})
+	if err != nil {
+		t.Fatalf("StartAuthenticationStateless: %v", err)
+	}
+	rawAuth, _ := json.Marshal(authState)
+	var authDoc map[string]any
+	_ = json.Unmarshal(rawAuth, &authDoc)
+	authDoc["session"].(map[string]any)["challenge"] = fuzzChallengeText
+	stableAuthRaw, _ := json.Marshal(authDoc)
+	var stableAuth webauthn.AuthenticationState
+	if err := json.Unmarshal(stableAuthRaw, &stableAuth); err != nil {
+		t.Fatalf("unmarshal stable AuthenticationState: %v", err)
+	}
+	authOpts.Response.Challenge = protocol.URLEncodedBase64(fuzzChallenge)
+	validTargeted := auth.Assertion(authOpts, 1)
+
+	discOpts, discState, err := svc.StartDiscoverableStateless()
+	if err != nil {
+		t.Fatalf("StartDiscoverableStateless: %v", err)
+	}
+	rawDisc, _ := json.Marshal(discState)
+	var discDoc map[string]any
+	_ = json.Unmarshal(rawDisc, &discDoc)
+	discDoc["session"].(map[string]any)["challenge"] = fuzzChallengeText
+	stableDiscRaw, _ := json.Marshal(discDoc)
+	var stableDisc webauthn.DiscoverableState
+	if err := json.Unmarshal(stableDiscRaw, &stableDisc); err != nil {
+		t.Fatalf("unmarshal stable DiscoverableState: %v", err)
+	}
+	discOpts.Response.Challenge = protocol.URLEncodedBase64(fuzzChallenge)
+	validDisc := auth.Assertion(discOpts, 2)
+
+	return passkey, stableAuth, validTargeted, stableDisc, validDisc
+}
 
 func FuzzFinishRegistration(f *testing.F) {
 	cfg, err := testauth.DefaultConfig()
@@ -29,12 +120,11 @@ func FuzzFinishRegistration(f *testing.F) {
 	if err != nil {
 		f.Fatalf("NewService: %v", err)
 	}
-	userID := uuid.MustParse("11111111-2222-3333-4444-555555555555")
-	regOpts, fixedState, err := baseSvc.StartRegistrationStateless(userID, "alice", "Alice", nil)
-	if err != nil {
-		f.Fatalf("StartRegistrationStateless: %v", err)
+	fixedState, validReg := deterministicRegistrationFixture(f, baseSvc)
+	// Confirm the deterministic valid seed actually reaches successful verification.
+	if _, err := baseSvc.VerifyRegistrationStateless(validReg, fixedState); err != nil {
+		f.Fatalf("deterministic valid registration seed failed: %v", err)
 	}
-	validReg := testauth.New(1).Register(regOpts)
 	cid, err := webauthn.ParseChallengeID(fuzzFirstID)
 	if err != nil {
 		f.Fatalf("ParseChallengeID: %v", err)
@@ -54,18 +144,21 @@ func FuzzFinishRegistration(f *testing.F) {
 			t.Fatalf("NewService: %v", err)
 		}
 		if err := store.InsertRegistration(cid, webauthn.StoredRegistration{
-			UserID:            userID,
+			UserID:            fuzzUserID,
 			State:             fixedState,
 			ExpiresAtUnixSecs: 400,
 		}, 100); err != nil {
 			t.Fatalf("InsertRegistration: %v", err)
 		}
 
-		// Compare stateful and stateless verification against the identical pending state.
+		// Compare stateful and stateless verification against the identical deterministic state.
 		_, statelessErr := svc.VerifyRegistrationStateless(data, fixedState)
 		_, statefulErr := svc.FinishRegistration(cid, data)
 		if (statelessErr == nil) != (statefulErr == nil) {
 			t.Fatalf("parity mismatch: stateless=%v stateful=%v", statelessErr, statefulErr)
+		}
+		if bytes.Equal(data, validReg) && (statelessErr != nil || statefulErr != nil) {
+			t.Fatalf("valid registration seed failed: stateless=%v stateful=%v", statelessErr, statefulErr)
 		}
 		if _, replayErr := svc.FinishRegistration(cid, data); !errors.Is(replayErr, webauthn.ErrChallengeNotFound) {
 			t.Fatalf("immediate replay err = %v, want ErrChallengeNotFound", replayErr)
@@ -82,27 +175,22 @@ func FuzzFinishAuthentication(f *testing.F) {
 	if err != nil {
 		f.Fatalf("NewService: %v", err)
 	}
-	auth := testauth.New(1)
-	userID := uuid.MustParse("11111111-2222-3333-4444-555555555555")
-	regOpts, regState, err := baseSvc.StartRegistrationStateless(userID, "alice", "Alice", nil)
-	if err != nil {
-		f.Fatalf("StartRegistrationStateless: %v", err)
+	passkey, fixedAuthState, validTargeted, fixedDiscState, validDisc := deterministicAuthFixtures(f, baseSvc)
+	lookupSeed := func(user uuid.UUID, cred []byte) (webauthn.Passkey, bool) {
+		if user == fuzzUserID && bytes.Equal(cred, passkey.CredID()) {
+			return passkey.Clone(), true
+		}
+		return webauthn.Passkey{}, false
 	}
-	passkey, err := baseSvc.VerifyRegistrationStateless(auth.Register(regOpts), regState)
-	if err != nil {
-		f.Fatalf("VerifyRegistrationStateless: %v", err)
+	// Confirm both deterministic valid seeds reach successful verification.
+	uidSeed := fuzzUserID
+	if _, err := baseSvc.VerifyAuthenticationStateless(&uidSeed, validTargeted, fixedAuthState); err != nil {
+		f.Fatalf("deterministic valid targeted seed failed: %v", err)
+	}
+	if _, err := baseSvc.VerifyDiscoverableStateless(validDisc, fixedDiscState, lookupSeed); err != nil {
+		f.Fatalf("deterministic valid discoverable seed failed: %v", err)
 	}
 
-	authOpts, fixedAuthState, err := baseSvc.StartAuthenticationStateless([]webauthn.Passkey{passkey})
-	if err != nil {
-		f.Fatalf("StartAuthenticationStateless: %v", err)
-	}
-	discOpts, fixedDiscState, err := baseSvc.StartDiscoverableStateless()
-	if err != nil {
-		f.Fatalf("StartDiscoverableStateless: %v", err)
-	}
-	validTargeted := auth.Assertion(authOpts, 1)
-	validDisc := auth.Assertion(discOpts, 2)
 	cidA, _ := webauthn.ParseChallengeID(fuzzFirstID)
 	cidD, _ := webauthn.ParseChallengeID(fuzzSecondID)
 
@@ -123,17 +211,20 @@ func FuzzFinishAuthentication(f *testing.F) {
 		_, _, _ = svc.IdentifyDiscoverable(data)
 
 		if err := store.InsertAuthentication(cidA, webauthn.StoredAuthentication{
-			UserID:            userID,
+			UserID:            fuzzUserID,
 			State:             fixedAuthState,
 			ExpiresAtUnixSecs: 400,
 		}, 100); err != nil {
 			t.Fatalf("InsertAuthentication: %v", err)
 		}
-		uid := userID
+		uid := fuzzUserID
 		_, statelessAuthErr := svc.VerifyAuthenticationStateless(&uid, data, fixedAuthState)
 		_, statefulAuthErr := svc.FinishAuthentication(cidA, data)
 		if (statelessAuthErr == nil) != (statefulAuthErr == nil) {
 			t.Fatalf("targeted parity mismatch: stateless=%v stateful=%v", statelessAuthErr, statefulAuthErr)
+		}
+		if bytes.Equal(data, validTargeted) && (statelessAuthErr != nil || statefulAuthErr != nil) {
+			t.Fatalf("valid targeted seed failed: stateless=%v stateful=%v", statelessAuthErr, statefulAuthErr)
 		}
 		if _, replayErr := svc.FinishAuthentication(cidA, data); !errors.Is(replayErr, webauthn.ErrChallengeNotFound) {
 			t.Fatalf("targeted replay err = %v, want ErrChallengeNotFound", replayErr)
@@ -145,18 +236,15 @@ func FuzzFinishAuthentication(f *testing.F) {
 		}, 100); err != nil {
 			t.Fatalf("InsertDiscoverable: %v", err)
 		}
-		lookup := func(user uuid.UUID, cred []byte) (webauthn.Passkey, bool) {
-			if user == userID && bytes.Equal(cred, passkey.CredID()) {
-				return passkey.Clone(), true
-			}
-			return webauthn.Passkey{}, false
-		}
-		_, statelessDiscErr := svc.VerifyDiscoverableStateless(data, fixedDiscState, lookup)
-		_, statefulDiscErr := svc.FinishDiscoverableAuthentication(cidD, data, lookup)
+		_, statelessDiscErr := svc.VerifyDiscoverableStateless(data, fixedDiscState, lookupSeed)
+		_, statefulDiscErr := svc.FinishDiscoverableAuthentication(cidD, data, lookupSeed)
 		if (statelessDiscErr == nil) != (statefulDiscErr == nil) {
 			t.Fatalf("discoverable parity mismatch: stateless=%v stateful=%v", statelessDiscErr, statefulDiscErr)
 		}
-		if _, replayErr := svc.FinishDiscoverableAuthentication(cidD, data, lookup); !errors.Is(replayErr, webauthn.ErrChallengeNotFound) {
+		if bytes.Equal(data, validDisc) && (statelessDiscErr != nil || statefulDiscErr != nil) {
+			t.Fatalf("valid discoverable seed failed: stateless=%v stateful=%v", statelessDiscErr, statefulDiscErr)
+		}
+		if _, replayErr := svc.FinishDiscoverableAuthentication(cidD, data, lookupSeed); !errors.Is(replayErr, webauthn.ErrChallengeNotFound) {
 			t.Fatalf("discoverable replay err = %v, want ErrChallengeNotFound", replayErr)
 		}
 	})
@@ -167,10 +255,7 @@ func FuzzChallengeStoreAndConfig(f *testing.F) {
 	if err != nil {
 		f.Fatalf("DefaultService: %v", err)
 	}
-	_, regState, err := svc.StartRegistrationStateless(uuid.New(), "alice", "Alice", nil)
-	if err != nil {
-		f.Fatalf("StartRegistrationStateless: %v", err)
-	}
+	regState, _ := deterministicRegistrationFixture(f, svc)
 
 	makeSeed := func(now, expires, later uint64, tail string) []byte {
 		buf := make([]byte, 24+len(tail))
@@ -181,6 +266,7 @@ func FuzzChallengeStoreAndConfig(f *testing.F) {
 		return buf
 	}
 
+	_ = base64.RawURLEncoding.EncodeToString(fuzzChallenge)
 	f.Add(makeSeed(100, 200, 150, fuzzFirstID+"|example.com|https://example.com"))
 	f.Add(makeSeed(100, 100, 100, "invalid|localhost|http://localhost:3000"))
 	f.Add(makeSeed(100, 150, 200, fuzzSecondID+"|127.0.0.1|http://127.0.0.1"))

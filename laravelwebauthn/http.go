@@ -104,6 +104,9 @@ func handleBoundedRequest(r *web.Request, next web.Next, hasOverride bool, overr
 	if limit < 0 {
 		return problem(http.StatusBadRequest)
 	}
+	if len(r.Header.Values("Trailer")) > 0 || len(r.Trailer) > 0 {
+		return problem(http.StatusBadRequest)
+	}
 
 	if existing, ok := r.Context().Value(bufferedBodyKey{}).(bufferedBody); ok && existing.present {
 		if int64(len(existing.data)) > limit {
@@ -114,9 +117,6 @@ func handleBoundedRequest(r *web.Request, next web.Next, hasOverride bool, overr
 			r = r.WithContext(context.WithValue(r.Context(), bufferedBodyKey{}, existing))
 		}
 	} else if r.Body != nil && r.Body != http.NoBody {
-		if len(r.Header.Values("Trailer")) > 0 || len(r.Trailer) > 0 {
-			return problem(http.StatusBadRequest)
-		}
 		raw, resp := readBoundedBody(r.Body, limit)
 		if resp != nil {
 			return resp

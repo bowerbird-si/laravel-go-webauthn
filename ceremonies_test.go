@@ -2,7 +2,10 @@ package webauthn_test
 
 import (
 	"bytes"
+	"crypto/rand"
+	"crypto/rsa"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -886,6 +889,17 @@ func TestRegistrationRejectsMalformedCOSEPublicKey(t *testing.T) {
 		return b
 	}
 
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("rsa.GenerateKey(2048): %v", err)
+	}
+	var rsaExp [4]byte
+	binary.BigEndian.PutUint32(rsaExp[:], uint32(rsaKey.E))
+	expBytes := bytes.TrimLeft(rsaExp[:], "\x00")
+	smallModulus := make([]byte, 64) // 512 bits (< Go's 1024-bit RSA minimum)
+	smallModulus[0] = 0x80
+	smallModulus[len(smallModulus)-1] = 0x01
+
 	cases := []struct {
 		name string
 		key  []byte
@@ -901,6 +915,14 @@ func TestRegistrationRejectsMalformedCOSEPublicKey(t *testing.T) {
 		{
 			name: "ES256 point not on P-256 curve",
 			key:  marshalCBOR(map[int]any{1: 2, 3: -7, -1: 1, -2: bytes.Repeat([]byte{0xff}, 32), -3: bytes.Repeat([]byte{0xff}, 32)}),
+		},
+		{
+			name: "RSA key declaring offered EC alg ES256",
+			key:  marshalCBOR(map[int]any{1: 3, 3: -7, -1: rsaKey.N.Bytes(), -2: expBytes}),
+		},
+		{
+			name: "RSA key below 1024-bit minimum with RS256",
+			key:  marshalCBOR(map[int]any{1: 3, 3: -257, -1: smallModulus, -2: expBytes}),
 		},
 		{
 			name: "unsupported key type with offered alg",
@@ -921,6 +943,19 @@ func TestRegistrationRejectsMalformedCOSEPublicKey(t *testing.T) {
 				t.Fatalf("FinishRegistration(%s) = %v, want ErrVerificationFailed", tc.name, err)
 			}
 		})
+	}
+
+	// A valid 2048-bit RSA key declaring RS256 is accepted under none attestation.
+	validRSAStart, err := svc.BeginRegistration(uuid.New(), "alice", "Alice", nil)
+	if err != nil {
+		t.Fatalf("BeginRegistration(valid RSA): %v", err)
+	}
+	validRSACOSE := marshalCBOR(map[int]any{1: 3, 3: -257, -1: rsaKey.N.Bytes(), -2: expBytes})
+	validRSAReg := testauth.New(1).RegisterWith(validRSAStart.Options, func(d *testauth.CeremonyData) {
+		d.RawCOSEKey = validRSACOSE
+	})
+	if _, err := svc.FinishRegistration(validRSAStart.ChallengeID, validRSAReg); err != nil {
+		t.Fatalf("FinishRegistration(valid 2048-bit RSA): %v", err)
 	}
 }
 
@@ -1112,6 +1147,19 @@ func TestRejectsCrossOriginNullAndEmptyUserHandle(t *testing.T) {
 	emptyHandleRaw, _ := json.Marshal(doc)
 	if _, err := svc.FinishAuthentication(authStart.ChallengeID, emptyHandleRaw); !errors.Is(err, webauthn.ErrVerificationFailed) {
 		t.Fatalf("targeted empty userHandle = %v, want ErrVerificationFailed", err)
+	}
+
+	// Present empty string "" userHandle is also rejected on stateless targeted auth when userID is nil.
+	nilOpts, nilState, err := svc.StartAuthenticationStateless([]webauthn.Passkey{enrolled.Passkey})
+	if err != nil {
+		t.Fatalf("StartAuthenticationStateless(nil empty handle): %v", err)
+	}
+	var nilDoc map[string]any
+	_ = json.Unmarshal(auth.Assertion(nilOpts, 1), &nilDoc)
+	nilDoc["response"].(map[string]any)["userHandle"] = ""
+	nilEmptyRaw, _ := json.Marshal(nilDoc)
+	if _, err := svc.VerifyAuthenticationStateless(nil, nilEmptyRaw, nilState); !errors.Is(err, webauthn.ErrVerificationFailed) {
+		t.Fatalf("stateless nil userID with empty userHandle = %v, want ErrVerificationFailed", err)
 	}
 
 	// Omitted userHandle and null userHandle remain accepted on targeted auth.
