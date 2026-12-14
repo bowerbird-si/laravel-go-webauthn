@@ -28,7 +28,7 @@
 
 4. **Memory exhaustion on challenge storage or HTTP JSON bodies**
    - *Control:* `MemoryChallengeStore` enforces a hard `maxEntries` cap shared across all ceremony types, sweeping expired entries when at capacity and returning `ErrChallengeStoreFull` if still full.
-   - *Control:* `laravelwebauthn.ReadJSON` and `laravelwebauthn.ReadJSONInto` (`laravelwebauthn/http.go`) read request bodies incrementally up to `maxBodyBytes + 1` (default `DefaultMaxBodyBytes` = 64 KiB inclusive), rejecting oversized payloads (`413`), HTTP trailers (`400`), stream read errors (`400`), and malformed or trailing JSON tokens (`400`).
+   - *Control:* `laravelwebauthn.Middleware`, `laravelwebauthn.ReadJSON`, `laravelwebauthn.ReadRequestJSON`, and `laravelwebauthn.ReadJSONInto` (`laravelwebauthn/http.go`) read request bodies incrementally up to `maxBodyBytes` (default `DefaultMaxBodyBytes` = 64 KiB inclusive) before Laravel's router input parser runs, rejecting oversized payloads (`413`), HTTP trailers (`400`), stream read errors (`400`), and malformed or trailing JSON tokens (`400`).
 
 5. **Secret leakage via logs, HTTP caching, or error messages**
    - *Control:* `ChallengeID` implements `String`, `GoString`, `Format`, and `LogValue` to always render `ChallengeID([REDACTED])`. `MemoryChallengeStore` and `Service` format methods emit only entry counts/capacity and TTL seconds. Sentinel errors carry static generic strings with no ceremony data.

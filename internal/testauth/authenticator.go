@@ -167,10 +167,17 @@ func (a *Authenticator) Register(options *webauthn.CreationOptions) []byte {
 // RegisterWith builds a registration response JSON after applying configure to CeremonyData.
 func (a *Authenticator) RegisterWith(options *webauthn.CreationOptions, configure func(*CeremonyData)) []byte {
 	pub := options.Response
-	if uid, ok := pub.User.ID.(protocol.URLEncodedBase64); ok {
+	switch uid := pub.User.ID.(type) {
+	case protocol.URLEncodedBase64:
 		a.userHandle = append([]byte(nil), uid...)
-	} else if b, ok := pub.User.ID.([]byte); ok {
-		a.userHandle = append([]byte(nil), b...)
+	case []byte:
+		a.userHandle = append([]byte(nil), uid...)
+	case string:
+		decoded, err := base64.RawURLEncoding.DecodeString(uid)
+		if err != nil {
+			panic(fmt.Sprintf("testauth: decode user.id: %v", err))
+		}
+		a.userHandle = decoded
 	}
 
 	ceremony := newCeremonyData(

@@ -36,7 +36,8 @@ Passkey registration validates the challenge, origin, RP ID SHA-256 hash, UP/UV 
    - Exposes `From(ctx) *webauthn.Service` and `ConfigFrom(ctx) Config`.
    - Bounded HTTP helpers mirroring `laravel-rust-webauthn`:
      - `DefaultMaxBodyBytes = 64 * 1024` (65,536 bytes inclusive).
-     - `ReadJSON[T any](r *web.Request, maxBodyBytes int64) (T, *web.Response)` and `ReadJSONInto(r *web.Request, maxBodyBytes int64, dst any) *web.Response`: stream request body up to `maxBodyBytes` inclusive, rejecting oversized bodies (`413`), HTTP trailers (`400`), transport read errors (`400`), malformed JSON or trailing tokens (`400`).
+     - `Middleware(maxBodyBytes ...int64) web.Middleware`: route middleware that bounds WebAuthn request bodies incrementally before Laravel's automatic `ParseInput` runs, rejects HTTP trailers (`400`), transport read errors (`400`), and oversized bodies (`413`), detaches `r.Body` for strict decoding in `ReadJSON` / `ReadRequestJSON`, and guarantees `Cache-Control: no-store`.
+     - `ReadJSON[T any](r *web.Request, maxBodyBytes int64) (T, *web.Response)`, `ReadRequestJSON[T any](r *web.Request) (T, *web.Response)`, and `ReadJSONInto(r *web.Request, maxBodyBytes int64, dst any) *web.Response`: decode bounded JSON strictly, rejecting oversized bodies (`413`), HTTP trailers (`400`), transport read errors (`400`), and malformed or trailing JSON tokens (`400`).
      - `ChallengeJSONResponse(value any) *web.Response`: returns `200 OK`, `Content-Type: application/json`, `Cache-Control: no-store` (or generic `500` on marshal failure).
      - `ErrorResponse(err error) *web.Response`: maps `webauthn.Err*` sentinels to non-cacheable generic JSON problem responses (`400`, `401`, `429`, `500`) with identical bodies to `laravel-rust-webauthn`.
 
