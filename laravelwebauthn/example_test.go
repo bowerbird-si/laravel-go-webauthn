@@ -19,8 +19,8 @@ type finishRegistrationRequest struct {
 }
 
 // Example demonstrates registering laravelwebauthn on a Laravel for Go 0.3
-// application and wiring passkey registration endpoints with bounded JSON
-// decoding and non-cacheable responses.
+// application on Web routes with Config.WebPaths bounding bodies before CSRF
+// input parsing and binding ChallengeID to the authenticated browser session.
 func Example() {
 	_ = laravel.Options{
 		Packages: []laravel.Package{
@@ -28,26 +28,32 @@ func Example() {
 				cfg.RPID = "example.com"
 				cfg.RPOrigin = "https://example.com"
 				cfg.RPName = "Example"
+				cfg.WebPaths = []string{"/webauthn/*"}
 			}),
 		},
 		Routes: laravel.Routes{
-			API: func(route *routing.Router, _ *config.Config) {
-				webauthnRoutes := route.Middleware(laravelwebauthn.Middleware())
-				webauthnRoutes.Post("/webauthn/register/start", func(r *web.Request) *web.Response {
+			Web: func(route *routing.Router, _ *config.Config) {
+				route.Post("/webauthn/register/start", func(r *web.Request) *web.Response {
 					// Replace with the authenticated account's stable WebAuthn UUID.
 					userID := uuid.New()
 					start, err := laravelwebauthn.From(r).BeginRegistration(userID, "alice", "Alice", nil)
 					if err != nil {
 						return laravelwebauthn.ErrorResponse(err)
 					}
+					r.Session().Put("webauthn_register_challenge", start.ChallengeID.Value())
 					return laravelwebauthn.ChallengeJSONResponse(start)
 				})
-				webauthnRoutes.Post("/webauthn/register/finish", func(r *web.Request) *web.Response {
+				route.Post("/webauthn/register/finish", func(r *web.Request) *web.Response {
 					payload, problem := laravelwebauthn.ReadRequestJSON[finishRegistrationRequest](r)
 					if problem != nil {
 						return problem
 					}
-					registered, err := laravelwebauthn.From(r).FinishRegistration(payload.ChallengeID, payload.Credential)
+					expected, ok := r.Session().Pull[string]("webauthn_register_challenge")
+					sessionID, err := webauthn.ParseChallengeID(expected)
+					if !ok || err != nil || sessionID != payload.ChallengeID {
+						return laravelwebauthn.ErrorResponse(webauthn.ErrChallengeNotFound)
+					}
+					registered, err := laravelwebauthn.From(r).FinishRegistration(sessionID, payload.Credential)
 					if err != nil {
 						return laravelwebauthn.ErrorResponse(err)
 					}

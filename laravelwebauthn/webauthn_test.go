@@ -1,14 +1,18 @@
 package laravelwebauthn_test
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -554,5 +558,310 @@ func TestErrorResponseGoldenStatusAndBodyMapping(t *testing.T) {
 	}
 	if badRes.Header.Get("Cache-Control") != "no-store" {
 		t.Fatalf("ChallengeJSONResponse(chan) Cache-Control = %q", badRes.Header.Get("Cache-Control"))
+	}
+}
+
+func TestWebRouteBodyCapRunsBeforeCSRFAndRetainsCSRFProtection(t *testing.T) {
+	svc, err := testauth.DefaultService()
+	if err != nil {
+		t.Fatalf("DefaultService: %v", err)
+	}
+	app, err := laravel.New(laravel.Options{
+		Env: config.NewEnv(map[string]string{
+			"APP_ENV": "testing",
+			"APP_KEY": "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+		}),
+		Packages: []laravel.Package{
+			laravelwebauthn.New(func(cfg *laravelwebauthn.Config) {
+				cfg.Service = svc
+				cfg.WebPaths = []string{"/webauthn/*"}
+			}),
+		},
+		Routes: laravel.Routes{
+			Web: func(route *routing.Router, _ *config.Config) {
+				route.Get("/webauthn/token", func(r *web.Request) *web.Response {
+					return laravelwebauthn.ChallengeJSONResponse(map[string]string{
+						"token": r.Session().Token(),
+					})
+				})
+				route.Post("/webauthn/register/finish", func(r *web.Request) *web.Response {
+					payload, problem := laravelwebauthn.ReadRequestJSON[map[string]any](r)
+					if problem != nil {
+						return problem
+					}
+					return laravelwebauthn.ChallengeJSONResponse(map[string]any{"ok": payload["ok"]})
+				})
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("laravel.New: %v", err)
+	}
+
+	// Obtain session cookie and CSRF token.
+	tokReq := httptest.NewRequest(http.MethodGet, "/webauthn/token", http.NoBody)
+	tokRec := httptest.NewRecorder()
+	app.ServeHTTP(tokRec, tokReq)
+	if tokRec.Code != http.StatusOK {
+		t.Fatalf("token status = %d", tokRec.Code)
+	}
+	if got := tokRec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("token Cache-Control = %q, want no-store", got)
+	}
+	var tokBody map[string]string
+	_ = json.Unmarshal(tokRec.Body.Bytes(), &tokBody)
+	cookies := tokRec.Result().Cookies()
+
+	// 1. Oversized body (> 64 KiB) returns 413 BEFORE ValidateCSRFToken parses or buffers 2 MiB.
+	overBody := bytes.Repeat([]byte(" "), int(laravelwebauthn.DefaultMaxBodyBytes)+1)
+	overReq := httptest.NewRequest(http.MethodPost, "/webauthn/register/finish", bytes.NewReader(overBody))
+	overReq.Header.Set("Content-Type", "application/json")
+	for _, c := range cookies {
+		overReq.AddCookie(c)
+	}
+	overRec := httptest.NewRecorder()
+	app.ServeHTTP(overRec, overReq)
+	if overRec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("Web oversized status = %d, want 413 (body=%s)", overRec.Code, overRec.Body.String())
+	}
+	if got := overRec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Web oversized Cache-Control = %q, want no-store", got)
+	}
+
+	// 2. Missing CSRF token with valid body size is still rejected by ValidateCSRFToken (403).
+	noCSRFReq := httptest.NewRequest(http.MethodPost, "/webauthn/register/finish", bytes.NewReader([]byte(`{"ok":true}`)))
+	noCSRFReq.Header.Set("Content-Type", "application/json")
+	noCSRFReq.Header.Set("Accept", "application/json")
+	for _, c := range cookies {
+		noCSRFReq.AddCookie(c)
+	}
+	noCSRFRec := httptest.NewRecorder()
+	app.ServeHTTP(noCSRFRec, noCSRFReq)
+	if noCSRFRec.Code != http.StatusForbidden || !strings.Contains(noCSRFRec.Body.String(), "CSRF") {
+		t.Fatalf("Web missing CSRF = (%d, %s), want (403, CSRF mismatch)", noCSRFRec.Code, noCSRFRec.Body.String())
+	}
+
+	// 3. Valid CSRF header + session cookie + valid JSON succeeds with Cache-Control: no-store.
+	okReq := httptest.NewRequest(http.MethodPost, "/webauthn/register/finish", bytes.NewReader([]byte(`{"ok":true}`)))
+	okReq.Header.Set("Content-Type", "application/json")
+	okReq.Header.Set("X-CSRF-TOKEN", tokBody["token"])
+	for _, c := range cookies {
+		okReq.AddCookie(c)
+	}
+	okRec := httptest.NewRecorder()
+	app.ServeHTTP(okRec, okReq)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("Web valid CSRF status = %d, want 200 (body=%s)", okRec.Code, okRec.Body.String())
+	}
+	if got := okRec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Web valid Cache-Control = %q, want no-store", got)
+	}
+}
+
+func TestRealHTTP11ChunkedTrailersRejected(t *testing.T) {
+	svc, err := testauth.DefaultService()
+	if err != nil {
+		t.Fatalf("DefaultService: %v", err)
+	}
+	app, err := laravel.New(laravel.Options{
+		Env: config.NewEnv(map[string]string{
+			"APP_ENV": "testing",
+			"APP_KEY": "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+		}),
+		Packages: []laravel.Package{
+			laravelwebauthn.New(func(cfg *laravelwebauthn.Config) {
+				cfg.Service = svc
+			}),
+		},
+		Routes: laravel.Routes{
+			API: func(route *routing.Router, _ *config.Config) {
+				route.Middleware(laravelwebauthn.Middleware()).Post("/echo", func(r *web.Request) *web.Response {
+					payload, problem := laravelwebauthn.ReadRequestJSON[map[string]any](r)
+					if problem != nil {
+						return problem
+					}
+					return laravelwebauthn.ChallengeJSONResponse(payload)
+				})
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("laravel.New: %v", err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	srv := &http.Server{Handler: laravelwebauthn.ObserveTrailers(app)}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	sendRawHTTP := func(rawReq string) *http.Response {
+		t.Helper()
+		conn, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatalf("net.Dial: %v", err)
+		}
+		defer func() { _ = conn.Close() }()
+		if _, err := io.WriteString(conn, rawReq); err != nil {
+			t.Fatalf("write raw HTTP: %v", err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatalf("ReadResponse: %v", err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp
+	}
+
+	chunk := `{"ok":true}`
+	chunkHex := fmt.Sprintf("%x", len(chunk))
+
+	// Declared trailer over real HTTP/1.1 connection.
+	declared := "POST /api/echo HTTP/1.1\r\n" +
+		"Host: example.com\r\n" +
+		"Content-Type: application/json\r\n" +
+		"Transfer-Encoding: chunked\r\n" +
+		"Trailer: X-Test-Trailer\r\n" +
+		"Connection: close\r\n\r\n" +
+		chunkHex + "\r\n" + chunk + "\r\n0\r\nX-Test-Trailer: synthetic\r\n\r\n"
+	if resp := sendRawHTTP(declared); resp.StatusCode != http.StatusBadRequest || resp.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("declared trailer = (%d, %q), want (400, no-store)", resp.StatusCode, resp.Header.Get("Cache-Control"))
+	}
+
+	// Undeclared trailer over real HTTP/1.1 connection (caught via ObserveTrailers).
+	undeclared := "POST /api/echo HTTP/1.1\r\n" +
+		"Host: example.com\r\n" +
+		"Content-Type: application/json\r\n" +
+		"Transfer-Encoding: chunked\r\n" +
+		"Connection: close\r\n\r\n" +
+		chunkHex + "\r\n" + chunk + "\r\n0\r\nX-Undeclared-Trailer: synthetic\r\n\r\n"
+	if resp := sendRawHTTP(undeclared); resp.StatusCode != http.StatusBadRequest || resp.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("undeclared trailer = (%d, %q), want (400, no-store)", resp.StatusCode, resp.Header.Get("Cache-Control"))
+	}
+
+	// Clean chunked HTTP/1.1 request without trailers succeeds.
+	clean := "POST /api/echo HTTP/1.1\r\n" +
+		"Host: example.com\r\n" +
+		"Content-Type: application/json\r\n" +
+		"Transfer-Encoding: chunked\r\n" +
+		"Connection: close\r\n\r\n" +
+		chunkHex + "\r\n" + chunk + "\r\n0\r\n\r\n"
+	if resp := sendRawHTTP(clean); resp.StatusCode != http.StatusOK || resp.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("clean chunked = (%d, %q), want (200, no-store)", resp.StatusCode, resp.Header.Get("Cache-Control"))
+	}
+}
+
+func TestProductionRejectsInjectedInsecureOrZeroService(t *testing.T) {
+	// Zero-value Service rejected in any environment.
+	_, err := laravel.New(laravel.Options{
+		Env: config.NewEnv(map[string]string{
+			"APP_ENV": "testing",
+			"APP_KEY": "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+		}),
+		Packages: []laravel.Package{
+			laravelwebauthn.New(func(cfg *laravelwebauthn.Config) {
+				cfg.Service = &webauthn.Service{}
+			}),
+		},
+	})
+	if err == nil {
+		t.Fatal("expected zero-value Config.Service to fail startup")
+	}
+
+	// Injected HTTP localhost Service rejected in APP_ENV=production.
+	localCfg, err := webauthn.NewConfig("localhost", "http://localhost:3000", webauthn.WithAllowInsecureLocalhost())
+	if err != nil {
+		t.Fatalf("NewConfig(localhost): %v", err)
+	}
+	localSvc, err := webauthn.NewService(localCfg)
+	if err != nil {
+		t.Fatalf("NewService(localhost): %v", err)
+	}
+	_, err = laravel.New(laravel.Options{
+		Env: config.NewEnv(map[string]string{
+			"APP_ENV": "production",
+			"APP_KEY": "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+		}),
+		Packages: []laravel.Package{
+			laravelwebauthn.New(func(cfg *laravelwebauthn.Config) {
+				cfg.Service = localSvc
+			}),
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "localhost") {
+		t.Fatalf("expected production refusal of injected localhost service, got %v", err)
+	}
+}
+
+func TestMiddlewareOverwritesCacheControlAndSyncsLimitWithReadRequestJSON(t *testing.T) {
+	svc, err := testauth.DefaultService()
+	if err != nil {
+		t.Fatalf("DefaultService: %v", err)
+	}
+	app, err := laravel.New(laravel.Options{
+		Env: config.NewEnv(map[string]string{
+			"APP_ENV": "testing",
+			"APP_KEY": "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+		}),
+		Packages: []laravel.Package{
+			laravelwebauthn.New(func(cfg *laravelwebauthn.Config) {
+				cfg.Service = svc
+				cfg.MaxBodyBytes = 1024
+			}),
+		},
+		Routes: laravel.Routes{
+			API: func(route *routing.Router, _ *config.Config) {
+				route.Middleware(laravelwebauthn.Middleware()).Get("/cacheable", func(_ *web.Request) *web.Response {
+					return web.Text("ok").WithHeader("Cache-Control", "public, max-age=3600")
+				})
+				route.Middleware(laravelwebauthn.Middleware(4096)).Post("/larger", func(r *web.Request) *web.Response {
+					payload, problem := laravelwebauthn.ReadRequestJSON[map[string]string](r)
+					if problem != nil {
+						return problem
+					}
+					return laravelwebauthn.ChallengeJSONResponse(map[string]int{"len": len(payload["pad"])})
+				})
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("laravel.New: %v", err)
+	}
+
+	// Preexisting public Cache-Control must be overwritten with no-store.
+	req := httptest.NewRequest(http.MethodGet, "/api/cacheable", http.NoBody)
+	rec := httptest.NewRecorder()
+	app.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("cacheable route = (%d, %q), want (200, no-store)", rec.Code, rec.Header().Get("Cache-Control"))
+	}
+
+	// Route middleware override (4096) above package default (1024) succeeds with ReadRequestJSON.
+	body, _ := json.Marshal(map[string]string{"pad": strings.Repeat("a", 2048)})
+	req = httptest.NewRequest(http.MethodPost, "/api/larger", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	app.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("larger route override status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+}
+
+func TestIntegerTTLOverflowRejected(t *testing.T) {
+	_, err := laravel.New(laravel.Options{
+		Env: config.NewEnv(map[string]string{
+			"APP_ENV":                "testing",
+			"APP_KEY":                "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+			"WEBAUTHN_RP_ID":         "example.com",
+			"WEBAUTHN_RP_ORIGIN":     "https://example.com",
+			"WEBAUTHN_CHALLENGE_TTL": "9223372036854775807",
+		}),
+		Packages: []laravel.Package{laravelwebauthn.New()},
+	})
+	if err == nil {
+		t.Fatal("expected overflowing integer WEBAUTHN_CHALLENGE_TTL to fail startup")
 	}
 }

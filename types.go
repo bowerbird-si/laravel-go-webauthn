@@ -139,12 +139,54 @@ type RegistrationStart struct {
 	ExpiresAt   uint64           `json:"expires_at"`
 }
 
+// String redacts challenge ID and WebAuthn challenge bytes.
+func (r RegistrationStart) String() string {
+	return fmt.Sprintf("RegistrationStart{challenge_id: %s, expires_at: %d}", challengeIDRedacted, r.ExpiresAt)
+}
+
+// GoString redacts challenge ID and WebAuthn challenge bytes.
+func (r RegistrationStart) GoString() string { return r.String() }
+
+// Format redacts challenge ID and WebAuthn challenge bytes for all fmt verbs.
+func (r RegistrationStart) Format(st fmt.State, _ rune) {
+	_, _ = io.WriteString(st, r.String())
+}
+
+// LogValue redacts challenge ID and WebAuthn challenge bytes for both TextHandler and JSONHandler.
+func (r RegistrationStart) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("challenge_id", challengeIDRedacted),
+		slog.Uint64("expires_at", r.ExpiresAt),
+	)
+}
+
 // AuthenticationStart is returned by [Service.BeginAuthentication] and
 // [Service.BeginDiscoverableAuthentication] to send to the browser.
 type AuthenticationStart struct {
 	ChallengeID ChallengeID     `json:"challenge_id"`
 	Options     *RequestOptions `json:"options"`
 	ExpiresAt   uint64          `json:"expires_at"`
+}
+
+// String redacts challenge ID and WebAuthn challenge bytes.
+func (a AuthenticationStart) String() string {
+	return fmt.Sprintf("AuthenticationStart{challenge_id: %s, expires_at: %d}", challengeIDRedacted, a.ExpiresAt)
+}
+
+// GoString redacts challenge ID and WebAuthn challenge bytes.
+func (a AuthenticationStart) GoString() string { return a.String() }
+
+// Format redacts challenge ID and WebAuthn challenge bytes for all fmt verbs.
+func (a AuthenticationStart) Format(st fmt.State, _ rune) {
+	_, _ = io.WriteString(st, a.String())
+}
+
+// LogValue redacts challenge ID and WebAuthn challenge bytes for both TextHandler and JSONHandler.
+func (a AuthenticationStart) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("challenge_id", challengeIDRedacted),
+		slog.Uint64("expires_at", a.ExpiresAt),
+	)
 }
 
 // RegisteredPasskey is a verified enrollment returned by [Service.FinishRegistration].

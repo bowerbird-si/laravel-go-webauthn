@@ -63,7 +63,10 @@ type CeremonyData struct {
 	RPID           string
 	Flags          byte
 	CredentialType string
-	RawClientData  []byte
+	// RawClientData overrides the generated clientDataJSON bytes when non-empty.
+	RawClientData []byte
+	// RawCOSEKey overrides the generated CBOR COSE public key bytes during registration when non-empty.
+	RawCOSEKey []byte
 }
 
 func newCeremonyData(kind string, challenge []byte, rpID string, flags byte) CeremonyData {
@@ -190,16 +193,22 @@ func (a *Authenticator) RegisterWith(options *webauthn.CreationOptions, configur
 		configure(&ceremony)
 	}
 
-	coseKey := map[int]any{
-		1:  2,      // kty: EC2
-		3:  -7,     // alg: ES256
-		-1: 1,      // crv: P-256
-		-2: a.pubX, // x
-		-3: a.pubY, // y
-	}
-	coseBytes, err := webauthncbor.Marshal(coseKey)
-	if err != nil {
-		panic(fmt.Sprintf("testauth: marshal COSE key: %v", err))
+	var coseBytes []byte
+	if len(ceremony.RawCOSEKey) > 0 {
+		coseBytes = append([]byte(nil), ceremony.RawCOSEKey...)
+	} else {
+		coseKey := map[int]any{
+			1:  2,      // kty: EC2
+			3:  -7,     // alg: ES256
+			-1: 1,      // crv: P-256
+			-2: a.pubX, // x
+			-3: a.pubY, // y
+		}
+		var err error
+		coseBytes, err = webauthncbor.Marshal(coseKey)
+		if err != nil {
+			panic(fmt.Sprintf("testauth: marshal COSE key: %v", err))
+		}
 	}
 
 	var authData bytes.Buffer

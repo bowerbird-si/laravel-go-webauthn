@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/go-webauthn/webauthn/protocol"
+	"github.com/go-webauthn/webauthn/protocol/webauthncose"
 	gw "github.com/go-webauthn/webauthn/webauthn"
 	"github.com/google/uuid"
 )
@@ -20,10 +21,11 @@ import (
 // server-side ceremony persistence. Service is safe for concurrent use by
 // multiple goroutines.
 type Service struct {
-	verifier *gw.WebAuthn
-	store    ChallengeStore
-	ttlSecs  uint64
-	clock    func() (uint64, error)
+	verifier               *gw.WebAuthn
+	store                  ChallengeStore
+	ttlSecs                uint64
+	allowInsecureLocalhost bool
+	clock                  func() (uint64, error)
 }
 
 // ServiceOption customizes [NewService].
@@ -90,11 +92,28 @@ func NewService(cfg Config, opts ...ServiceOption) (*Service, error) {
 	}
 
 	return &Service{
-		verifier: verifier,
-		store:    store,
-		ttlSecs:  cfg.ttlSecs(),
-		clock:    clock,
+		verifier:               verifier,
+		store:                  store,
+		ttlSecs:                cfg.ttlSecs(),
+		allowInsecureLocalhost: cfg.allowInsecureLocalhost,
+		clock:                  clock,
 	}, nil
+}
+
+// Validate reports whether s was constructed with a valid configuration and store.
+func (s *Service) Validate() error {
+	if s == nil || s.verifier == nil || s.store == nil || s.clock == nil || s.ttlSecs == 0 {
+		return ErrInvalidConfig
+	}
+	return nil
+}
+
+// AllowInsecureLocalhost reports whether s was configured to allow http://localhost.
+func (s *Service) AllowInsecureLocalhost() bool {
+	if s == nil {
+		return false
+	}
+	return s.allowInsecureLocalhost
 }
 
 // String renders only the configured TTL without exposing internal verifier or store state.
@@ -337,11 +356,10 @@ func (s *Service) StartRegistrationStateless(
 			if len(id) == 0 {
 				return nil, RegistrationState{}, ErrInvalidInput
 			}
-			idCopy := slices.Clone(id)
-			excluded = append(excluded, idCopy)
+			excluded = append(excluded, slices.Clone(id))
 			descriptors = append(descriptors, protocol.CredentialDescriptor{
 				Type:         protocol.PublicKeyCredentialType,
-				CredentialID: protocol.URLEncodedBase64(idCopy),
+				CredentialID: protocol.URLEncodedBase64(slices.Clone(id)),
 			})
 		}
 		opts = append(opts, gw.WithExclusions(descriptors))
@@ -353,7 +371,7 @@ func (s *Service) StartRegistrationStateless(
 	}
 
 	return creation, RegistrationState{
-		session:               *session,
+		session:               cloneSessionData(*session),
 		userID:                userID,
 		excludedCredentialIDs: excluded,
 		valid:                 true,
@@ -390,6 +408,12 @@ func (s *Service) VerifyRegistrationStateless(
 		return Passkey{}, ErrVerificationFailed
 	}
 
+	// Validate key-specific COSE parameters (curve points, RSA modulus/exponent,
+	// OKP key length, etc.) even when attestation is "none".
+	if parsedKey, err := webauthncose.ParsePublicKey(cred.PublicKey); err != nil || parsedKey == nil {
+		return Passkey{}, ErrVerificationFailed
+	}
+
 	for _, excludedID := range state.excludedCredentialIDs {
 		if bytes.Equal(cred.ID, excludedID) {
 			return Passkey{}, ErrVerificationFailed
@@ -418,9 +442,8 @@ func (s *Service) StartAuthenticationStateless(
 		if len(pk.cred.ID) == 0 || len(pk.cred.PublicKey) == 0 {
 			return nil, AuthenticationState{}, ErrInvalidInput
 		}
-		cloned := pk.Clone()
-		clonedPasskeys[i] = cloned
-		gwCreds[i] = cloned.cred
+		clonedPasskeys[i] = pk.Clone()
+		gwCreds[i] = pk.Clone().cred
 	}
 
 	user := userAdapter{creds: gwCreds}
@@ -430,7 +453,7 @@ func (s *Service) StartAuthenticationStateless(
 	}
 
 	return assertion, AuthenticationState{
-		session:     *session,
+		session:     cloneSessionData(*session),
 		credentials: clonedPasskeys,
 		valid:       true,
 	}, nil
@@ -464,8 +487,13 @@ func (s *Service) VerifyAuthenticationStateless(
 		return VerifiedAssertion{}, err
 	}
 
-	if userID != nil && len(parsed.Response.UserHandle) > 0 && !bytes.Equal(parsed.Response.UserHandle, userID[:]) {
-		return VerifiedAssertion{}, ErrVerificationFailed
+	if userID != nil {
+		if len(parsed.Response.UserHandle) > 0 && !bytes.Equal(parsed.Response.UserHandle, userID[:]) {
+			return VerifiedAssertion{}, ErrVerificationFailed
+		}
+		if emptyHandle, err := hasEmptyUserHandle(responseJSON); err != nil || emptyHandle {
+			return VerifiedAssertion{}, ErrVerificationFailed
+		}
 	}
 
 	gwCreds := make([]gw.Credential, len(state.credentials))
@@ -521,7 +549,7 @@ func (s *Service) StartDiscoverableStateless() (*RequestOptions, DiscoverableSta
 	}
 
 	return assertion, DiscoverableState{
-		session: *session,
+		session: cloneSessionData(*session),
 		valid:   true,
 	}, nil
 }
@@ -717,11 +745,12 @@ func checkSameOriginClientData(rawClientDataJSON []byte) error {
 			}
 			seenCrossOrigin = true
 			trimmed := bytes.TrimSpace(rawVal)
-			if !bytes.Equal(trimmed, []byte("null")) {
-				var crossOrigin bool
-				if err := json.Unmarshal(trimmed, &crossOrigin); err != nil || crossOrigin {
-					return ErrVerificationFailed
-				}
+			if bytes.Equal(trimmed, []byte("null")) {
+				return ErrVerificationFailed
+			}
+			var crossOrigin bool
+			if err := json.Unmarshal(trimmed, &crossOrigin); err != nil || crossOrigin {
+				return ErrVerificationFailed
 			}
 		case "topOrigin":
 			if seenTopOrigin {
@@ -759,3 +788,29 @@ func (u userAdapter) WebAuthnID() []byte                   { return u.id }
 func (u userAdapter) WebAuthnName() string                 { return u.name }
 func (u userAdapter) WebAuthnDisplayName() string          { return u.displayName }
 func (u userAdapter) WebAuthnCredentials() []gw.Credential { return u.creds }
+
+// hasEmptyUserHandle reports whether the assertion JSON carries an explicit
+// non-null empty string "" for response.userHandle. Omitted or null userHandle
+// returns false.
+func hasEmptyUserHandle(responseJSON []byte) (bool, error) {
+	var outer struct {
+		Response struct {
+			UserHandle *json.RawMessage `json:"userHandle"`
+		} `json:"response"`
+	}
+	if err := json.Unmarshal(responseJSON, &outer); err != nil {
+		return false, err
+	}
+	if outer.Response.UserHandle == nil {
+		return false, nil
+	}
+	trimmed := bytes.TrimSpace(*outer.Response.UserHandle)
+	if bytes.Equal(trimmed, []byte("null")) {
+		return false, nil
+	}
+	var handle string
+	if err := json.Unmarshal(trimmed, &handle); err != nil {
+		return false, err
+	}
+	return len(handle) == 0, nil
+}

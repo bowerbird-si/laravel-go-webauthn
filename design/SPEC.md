@@ -31,12 +31,13 @@ Passkey registration validates the challenge, origin, RP ID SHA-256 hash, UP/UV 
 
 2. **Laravel for Go 0.3 adapter (`github.com/bowerbird-si/laravel-go-webauthn/laravelwebauthn`)**
    - `Package` implementing `laravel.Package` via `New(configure ...func(*Config))` and `Register(app *laravel.Registrar) error`.
-   - Reads `WEBAUTHN_*` environment variables (`WEBAUTHN_RP_ID`, `WEBAUTHN_RP_ORIGIN`, `WEBAUTHN_RP_NAME`, `WEBAUTHN_ALLOWED_SUB_ORIGINS`, `WEBAUTHN_ALLOW_INSECURE_LOCALHOST`, `WEBAUTHN_CHALLENGE_TTL`, `WEBAUTHN_MAX_PENDING_CHALLENGES`, `WEBAUTHN_MAX_BODY_BYTES`) and applies code callbacks in order.
-   - Refuses `AllowInsecureLocalhost` when `APP_ENV=production`.
+   - Reads `WEBAUTHN_*` environment variables (`WEBAUTHN_RP_ID`, `WEBAUTHN_RP_ORIGIN`, `WEBAUTHN_RP_NAME`, `WEBAUTHN_ALLOWED_SUB_ORIGINS`, `WEBAUTHN_ALLOW_INSECURE_LOCALHOST`, `WEBAUTHN_CHALLENGE_TTL`, `WEBAUTHN_MAX_PENDING_CHALLENGES`, `WEBAUTHN_MAX_BODY_BYTES`, `WEBAUTHN_WEB_PATHS`) and applies code callbacks in order.
+   - Validates injected `Config.Service` instances (rejecting zero-value services) and refuses `AllowInsecureLocalhost` when `APP_ENV=production` (whether from config or an injected service).
    - Exposes `From(ctx) *webauthn.Service` and `ConfigFrom(ctx) Config`.
    - Bounded HTTP helpers mirroring `laravel-rust-webauthn`:
      - `DefaultMaxBodyBytes = 64 * 1024` (65,536 bytes inclusive).
-     - `Middleware(maxBodyBytes ...int64) web.Middleware`: route middleware that bounds WebAuthn request bodies incrementally before Laravel's automatic `ParseInput` runs, rejects HTTP trailers (`400`), transport read errors (`400`), and oversized bodies (`413`), detaches `r.Body` for strict decoding in `ReadJSON` / `ReadRequestJSON`, and guarantees `Cache-Control: no-store`.
+     - `Middleware(maxBodyBytes ...int64) web.Middleware` and `MiddlewareForPaths(patterns []string, maxBodyBytes ...int64) web.Middleware` (auto-prepended to `Web` middleware when `Config.WebPaths` is set): bound WebAuthn request bodies incrementally before Laravel's `ValidateCSRFToken` and router `ParseInput` run, reject HTTP trailers (`400`), transport read errors (`400`), and oversized bodies (`413`), detach `r.Body` for strict decoding in `ReadJSON` / `ReadRequestJSON`, and unconditionally set `Cache-Control: no-store`.
+     - `ObserveTrailers(next http.Handler) http.Handler`: pre-allocates `r.Trailer` before Laravel's request shallow copy so undeclared HTTP/1.1 chunked trailers remain observable and are rejected.
      - `ReadJSON[T any](r *web.Request, maxBodyBytes int64) (T, *web.Response)`, `ReadRequestJSON[T any](r *web.Request) (T, *web.Response)`, and `ReadJSONInto(r *web.Request, maxBodyBytes int64, dst any) *web.Response`: decode bounded JSON strictly, rejecting oversized bodies (`413`), HTTP trailers (`400`), transport read errors (`400`), and malformed or trailing JSON tokens (`400`).
      - `ChallengeJSONResponse(value any) *web.Response`: returns `200 OK`, `Content-Type: application/json`, `Cache-Control: no-store` (or generic `500` on marshal failure).
      - `ErrorResponse(err error) *web.Response`: maps `webauthn.Err*` sentinels to non-cacheable generic JSON problem responses (`400`, `401`, `429`, `500`) with identical bodies to `laravel-rust-webauthn`.

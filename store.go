@@ -134,6 +134,27 @@ type StoredRegistration struct {
 	ExpiresAtUnixSecs uint64            `json:"expires_at_unix_secs"`
 }
 
+// String redacts confidential registration state.
+func (s StoredRegistration) String() string {
+	return fmt.Sprintf("StoredRegistration{state: RegistrationState([REDACTED]), expires_at_unix_secs: %d}", s.ExpiresAtUnixSecs)
+}
+
+// GoString redacts confidential registration state.
+func (s StoredRegistration) GoString() string { return s.String() }
+
+// Format redacts confidential registration state for all fmt verbs.
+func (s StoredRegistration) Format(st fmt.State, _ rune) {
+	_, _ = io.WriteString(st, s.String())
+}
+
+// LogValue redacts confidential registration state for both TextHandler and JSONHandler.
+func (s StoredRegistration) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("state", "RegistrationState([REDACTED])"),
+		slog.Uint64("expires_at_unix_secs", s.ExpiresAtUnixSecs),
+	)
+}
+
 // StoredAuthentication is a pending authentication record for trusted server-side storage.
 type StoredAuthentication struct {
 	UserID            uuid.UUID           `json:"user_id"`
@@ -141,11 +162,53 @@ type StoredAuthentication struct {
 	ExpiresAtUnixSecs uint64              `json:"expires_at_unix_secs"`
 }
 
+// String redacts confidential authentication state.
+func (s StoredAuthentication) String() string {
+	return fmt.Sprintf("StoredAuthentication{state: AuthenticationState([REDACTED]), expires_at_unix_secs: %d}", s.ExpiresAtUnixSecs)
+}
+
+// GoString redacts confidential authentication state.
+func (s StoredAuthentication) GoString() string { return s.String() }
+
+// Format redacts confidential authentication state for all fmt verbs.
+func (s StoredAuthentication) Format(st fmt.State, _ rune) {
+	_, _ = io.WriteString(st, s.String())
+}
+
+// LogValue redacts confidential authentication state for both TextHandler and JSONHandler.
+func (s StoredAuthentication) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("state", "AuthenticationState([REDACTED])"),
+		slog.Uint64("expires_at_unix_secs", s.ExpiresAtUnixSecs),
+	)
+}
+
 // StoredDiscoverableAuthentication is a pending discoverable authentication
 // record for trusted server-side storage.
 type StoredDiscoverableAuthentication struct {
 	State             DiscoverableState `json:"state"`
 	ExpiresAtUnixSecs uint64            `json:"expires_at_unix_secs"`
+}
+
+// String redacts confidential discoverable authentication state.
+func (s StoredDiscoverableAuthentication) String() string {
+	return fmt.Sprintf("StoredDiscoverableAuthentication{state: DiscoverableState([REDACTED]), expires_at_unix_secs: %d}", s.ExpiresAtUnixSecs)
+}
+
+// GoString redacts confidential discoverable authentication state.
+func (s StoredDiscoverableAuthentication) GoString() string { return s.String() }
+
+// Format redacts confidential discoverable authentication state for all fmt verbs.
+func (s StoredDiscoverableAuthentication) Format(st fmt.State, _ rune) {
+	_, _ = io.WriteString(st, s.String())
+}
+
+// LogValue redacts confidential discoverable authentication state for both TextHandler and JSONHandler.
+func (s StoredDiscoverableAuthentication) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("state", "DiscoverableState([REDACTED])"),
+		slog.Uint64("expires_at_unix_secs", s.ExpiresAtUnixSecs),
+	)
 }
 
 // ChallengeStore provides server-side persistence for pending WebAuthn ceremonies.

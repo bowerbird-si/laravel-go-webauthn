@@ -60,6 +60,13 @@ func (p *Package) Register(app *laravel.Registrar) error {
 	}
 
 	app.Services(svc)
+	if len(svc.config.WebPaths) > 0 {
+		paths := slices.Clone(svc.config.WebPaths)
+		limit := svc.config.MaxBodyBytes
+		app.Middleware(func(m *laravel.Middleware) {
+			m.Web.Prepend(MiddlewareForPaths(paths, limit))
+		})
+	}
 	return nil
 }
 
@@ -75,9 +82,21 @@ func newAppService(cfg Config, env config.Environment) (*appService, error) {
 	if env == config.Production && cfg.AllowInsecureLocalhost {
 		return nil, errors.New("AllowInsecureLocalhost cannot be enabled when APP_ENV=production")
 	}
+	for _, p := range cfg.WebPaths {
+		if p == "" {
+			return nil, fmt.Errorf("WebPaths contains an empty pattern: %w", webauthn.ErrInvalidConfig)
+		}
+	}
 
 	svc := cfg.Service
-	if svc == nil {
+	if svc != nil {
+		if err := svc.Validate(); err != nil {
+			return nil, err
+		}
+		if env == config.Production && svc.AllowInsecureLocalhost() {
+			return nil, errors.New("Config.Service allows insecure localhost, which cannot be enabled when APP_ENV=production")
+		}
+	} else {
 		coreCfg, err := cfg.ToCoreConfig()
 		if err != nil {
 			return nil, err

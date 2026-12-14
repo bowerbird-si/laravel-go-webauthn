@@ -12,7 +12,7 @@ text = "Rejects non-zero signature counter rollback or reuse instead of issuing 
 
 [[feature]]
 title = "Strict same-origin enforcement"
-text = "Rejects crossOrigin: true, any non-null topOrigin (including empty strings), duplicate clientDataJSON keys, and non-public-key credential types on every ceremony."
+text = "Rejects crossOrigin: true, crossOrigin: null, any non-null topOrigin (including empty strings), duplicate crossOrigin or topOrigin keys, and non-public-key credential types on every ceremony."
 
 [[feature]]
 title = "Atomic single-use challenge store"

@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"slices"
 
 	"go.laravel.com/web"
 
@@ -21,13 +22,30 @@ type bufferedBodyKey struct{}
 
 type bufferedBody struct {
 	data    []byte
+	limit   int64
 	present bool
+}
+
+// ObserveTrailers wraps a standard [http.Handler] (such as [*laravel.App]) so
+// that undeclared HTTP/1.1 chunked trailers remain observable after Laravel's
+// kernel shallow-copies the incoming [*http.Request].
+//
+// Pre-allocating a non-nil [http.Request.Trailer] map before ServeHTTP ensures
+// Go's net/http merges both declared and undeclared trailers into the shared
+// map, allowing [Middleware] and [ReadJSONInto] to reject them with HTTP 400.
+func ObserveTrailers(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Trailer == nil {
+			r.Trailer = http.Header{}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // Middleware returns a Laravel for Go route middleware that bounds WebAuthn
 // request bodies before the router's automatic input parser runs, rejects HTTP
-// trailers and transport read errors, and ensures Cache-Control: no-store on
-// responses.
+// trailers and transport read errors, and enforces Cache-Control: no-store
+// unconditionally on responses.
 //
 // Pass an optional maxBodyBytes to override the package's configured
 // [Config.MaxBodyBytes] (default [DefaultMaxBodyBytes]) for a specific route or
@@ -38,6 +56,11 @@ type bufferedBody struct {
 //
 //	tight := route.Middleware(laravelwebauthn.Middleware(32 * 1024))
 //	tight.Post("/webauthn/assertion", finishAssertion)
+//
+// For routes on Laravel's Web group (which installs ValidateCSRFToken outside
+// route middleware), configure [Config.WebPaths] or prepend
+// [MiddlewareForPaths] to the Web middleware stack so the body cap runs before
+// CSRF input parsing while retaining header/SameSite CSRF protection.
 func Middleware(maxBodyBytes ...int64) web.Middleware {
 	var override int64 = -1
 	hasOverride := len(maxBodyBytes) > 0
@@ -46,45 +69,80 @@ func Middleware(maxBodyBytes ...int64) web.Middleware {
 	}
 
 	return web.MiddlewareFunc(func(r *web.Request, next web.Next) *web.Response {
-		limit := DefaultMaxBodyBytes
-		if hasOverride {
-			limit = override
-		} else if svc, ok := tryAppServiceFrom(r); ok {
-			limit = svc.config.MaxBodyBytes
+		return handleBoundedRequest(r, next, hasOverride, override)
+	})
+}
+
+// MiddlewareForPaths returns a middleware that applies [Middleware] only to
+// requests whose path matches any pattern in patterns (via [web.Request.Is]).
+// Prepend it to Laravel's Web middleware stack (or configure [Config.WebPaths])
+// so WebAuthn endpoints enforce their body cap before ValidateCSRFToken calls
+// ParseInput while keeping CSRF verification active.
+func MiddlewareForPaths(patterns []string, maxBodyBytes ...int64) web.Middleware {
+	cloned := slices.Clone(patterns)
+	var override int64 = -1
+	hasOverride := len(maxBodyBytes) > 0
+	if hasOverride {
+		override = maxBodyBytes[0]
+	}
+
+	return web.MiddlewareFunc(func(r *web.Request, next web.Next) *web.Response {
+		if len(cloned) == 0 || !r.Is(cloned...) {
+			return next(r)
 		}
-		if limit < 0 {
+		return handleBoundedRequest(r, next, hasOverride, override)
+	})
+}
+
+func handleBoundedRequest(r *web.Request, next web.Next, hasOverride bool, override int64) *web.Response {
+	limit := DefaultMaxBodyBytes
+	if hasOverride {
+		limit = override
+	} else if svc, ok := tryAppServiceFrom(r); ok {
+		limit = svc.config.MaxBodyBytes
+	}
+	if limit < 0 {
+		return problem(http.StatusBadRequest)
+	}
+
+	if existing, ok := r.Context().Value(bufferedBodyKey{}).(bufferedBody); ok && existing.present {
+		if int64(len(existing.data)) > limit {
+			return problem(http.StatusRequestEntityTooLarge)
+		}
+		if hasOverride && limit < existing.limit {
+			existing.limit = limit
+			r = r.WithContext(context.WithValue(r.Context(), bufferedBodyKey{}, existing))
+		}
+	} else if r.Body != nil && r.Body != http.NoBody {
+		if len(r.Header.Values("Trailer")) > 0 || len(r.Trailer) > 0 {
 			return problem(http.StatusBadRequest)
 		}
-
-		if r.Body != nil && r.Body != http.NoBody {
-			raw, resp := readBoundedBody(r.Body, limit)
-			if resp != nil {
-				return resp
-			}
-			if len(r.Trailer) > 0 {
-				return problem(http.StatusBadRequest)
-			}
-			// Detach the raw body so Laravel's router ParseInput does not
-			// re-parse malformed JSON or form-encoded payloads before the
-			// WebAuthn handler runs.
-			r.Body = http.NoBody
-			r = r.WithContext(context.WithValue(r.Context(), bufferedBodyKey{}, bufferedBody{
-				data:    raw,
-				present: true,
-			}))
+		raw, resp := readBoundedBody(r.Body, limit)
+		if resp != nil {
+			return resp
 		}
-
-		res := next(r)
-		if res != nil {
-			if res.Header == nil {
-				res.Header = http.Header{}
-			}
-			if res.Header.Get("Cache-Control") == "" {
-				res.Header.Set("Cache-Control", "no-store")
-			}
+		if len(r.Trailer) > 0 {
+			return problem(http.StatusBadRequest)
 		}
-		return res
-	})
+		// Detach the raw body so Laravel's router ParseInput and CSRF token
+		// body fallback do not re-parse or buffer malformed/oversized payloads
+		// before the WebAuthn handler runs.
+		r.Body = http.NoBody
+		r = r.WithContext(context.WithValue(r.Context(), bufferedBodyKey{}, bufferedBody{
+			data:    raw,
+			limit:   limit,
+			present: true,
+		}))
+	}
+
+	res := next(r)
+	if res != nil {
+		if res.Header == nil {
+			res.Header = http.Header{}
+		}
+		res.Header.Set("Cache-Control", "no-store")
+	}
+	return res
 }
 
 func tryAppServiceFrom(ctx context.Context) (svc *appService, ok bool) {
@@ -110,20 +168,25 @@ func ReadJSON[T any](r *web.Request, maxBodyBytes int64) (T, *web.Response) {
 	return dst, nil
 }
 
-// ReadRequestJSON reads and decodes JSON from r using the registered package's
-// configured [Config.MaxBodyBytes] (default [DefaultMaxBodyBytes]).
+// ReadRequestJSON reads and decodes JSON from r using the active middleware
+// body limit when [Middleware] or [MiddlewareForPaths] ran, or the registered
+// package's [Config.MaxBodyBytes] (default [DefaultMaxBodyBytes]) otherwise.
 func ReadRequestJSON[T any](r *web.Request) (T, *web.Response) {
-	return ReadJSON[T](r, appServiceFrom(r).config.MaxBodyBytes)
+	limit := appServiceFrom(r).config.MaxBodyBytes
+	if buffered, ok := r.Context().Value(bufferedBodyKey{}).(bufferedBody); ok && buffered.present && buffered.limit >= 0 {
+		limit = buffered.limit
+	}
+	return ReadJSON[T](r, limit)
 }
 
 // ReadJSONInto reads and decodes JSON from r's raw body into dst up to
 // maxBodyBytes inclusive. It returns nil on success or a non-cacheable JSON
 // problem [*web.Response] on error.
 //
-// Attach [Middleware] to Laravel for Go routes so malformed or oversized bodies
-// are handled consistently before the router's automatic input parser runs.
-// ReadJSONInto also works directly on raw requests (for example in unit tests
-// or standard http.Handler routes).
+// Attach [Middleware] (or configure [Config.WebPaths] for Web routes) so
+// malformed or oversized bodies are handled consistently before Laravel's
+// automatic input parser runs. Wrap the application handler with
+// [ObserveTrailers] to also observe and reject undeclared HTTP/1.1 trailers.
 func ReadJSONInto(r *web.Request, maxBodyBytes int64, dst any) *web.Response {
 	if r == nil || r.Request == nil || maxBodyBytes < 0 {
 		return problem(http.StatusBadRequest)
@@ -137,6 +200,9 @@ func ReadJSONInto(r *web.Request, maxBodyBytes int64, dst any) *web.Response {
 		raw = buffered.data
 	} else {
 		if r.Body == nil || r.Body == http.NoBody {
+			return problem(http.StatusBadRequest)
+		}
+		if len(r.Header.Values("Trailer")) > 0 || len(r.Trailer) > 0 {
 			return problem(http.StatusBadRequest)
 		}
 		var resp *web.Response

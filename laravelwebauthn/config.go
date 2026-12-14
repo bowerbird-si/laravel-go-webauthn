@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -48,6 +49,12 @@ type Config struct {
 	// [ReadRequestJSON] (WEBAUTHN_MAX_BODY_BYTES, default 65536).
 	MaxBodyBytes int64
 
+	// WebPaths lists route path patterns (matching [web.Request.Is], such as
+	// "/webauthn/*") on Laravel's Web route group whose bodies should be
+	// bounded before ValidateCSRFToken calls ParseInput
+	// (WEBAUTHN_WEB_PATHS, comma-separated).
+	WebPaths []string
+
 	// Store replaces the built-in MemoryChallengeStore with a custom atomic
 	// ChallengeStore implementation (code-only).
 	Store webauthn.ChallengeStore
@@ -85,12 +92,20 @@ func (c *Config) readFrom(env *config.Env) {
 	c.ChallengeTTL = env.Value("WEBAUTHN_CHALLENGE_TTL", c.ChallengeTTL, parseDurationOrSeconds)
 	c.MaxPendingChallenges = env.Int("WEBAUTHN_MAX_PENDING_CHALLENGES", c.MaxPendingChallenges)
 	c.MaxBodyBytes = env.Value("WEBAUTHN_MAX_BODY_BYTES", c.MaxBodyBytes, parsePositiveInt64)
+	if raw, ok := env.Lookup("WEBAUTHN_WEB_PATHS"); ok && strings.TrimSpace(raw) != "" {
+		parts := strings.Split(raw, ",")
+		paths := make([]string, len(parts))
+		for i, p := range parts {
+			paths[i] = strings.TrimSpace(p)
+		}
+		c.WebPaths = paths
+	}
 }
 
 func parseDurationOrSeconds(raw string) (time.Duration, error) {
 	raw = strings.TrimSpace(raw)
 	if secs, err := strconv.ParseInt(raw, 10, 64); err == nil {
-		if secs <= 0 {
+		if secs <= 0 || secs > math.MaxInt64/int64(time.Second) {
 			return 0, errors.New("must be a positive duration")
 		}
 		return time.Duration(secs) * time.Second, nil
@@ -152,5 +167,6 @@ func (c Config) LogValue() slog.Value {
 func (c Config) clone() Config {
 	out := c
 	out.AllowedSubOrigins = slices.Clone(c.AllowedSubOrigins)
+	out.WebPaths = slices.Clone(c.WebPaths)
 	return out
 }

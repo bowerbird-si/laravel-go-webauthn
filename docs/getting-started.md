@@ -19,9 +19,9 @@ The root package `github.com/bowerbird-si/laravel-go-webauthn` has no dependency
 
 ## Register the package and add routes
 
-Configure your canonical lowercase DNS `RPID` and `https://` `RPOrigin`, attach `laravelwebauthn.Middleware()` so WebAuthn request bodies are bounded before Laravel's automatic input parser runs, and decode payloads with `laravelwebauthn.ReadRequestJSON`.
+Configure your canonical lowercase DNS `RPID`, `https://` `RPOrigin`, and `WebPaths` so WebAuthn request bodies on Laravel's `Web` group are bounded before `ValidateCSRFToken` calls `ParseInput` while keeping CSRF protection active (clients send `X-CSRF-TOKEN` or `Sec-Fetch-Site: same-origin`). Bind each `ChallengeID` to the user's browser session and decode payloads with `laravelwebauthn.ReadRequestJSON`.
 
-In production, authenticate registration endpoints, bind `challenge_id` to the initiating browser session, and persist passkeys and updated counters in a database transaction before issuing a login session; see [Security](security.md).
+In production, authenticate registration endpoints, persist passkeys and updated counters in a database transaction before issuing a login session, and wrap the application handler with `laravelwebauthn.ObserveTrailers(app)` if you want undeclared HTTP/1.1 trailers rejected; see [Security](security.md).
 
 ```go
 package main
@@ -51,26 +51,32 @@ func appOptions() laravel.Options {
 				cfg.RPID = "example.com"
 				cfg.RPOrigin = "https://example.com"
 				cfg.RPName = "Example"
+				cfg.WebPaths = []string{"/webauthn/*"}
 			}),
 		},
 		Routes: laravel.Routes{
-			API: func(route *routing.Router, _ *config.Config) {
-				webauthnRoutes := route.Middleware(laravelwebauthn.Middleware())
-				webauthnRoutes.Post("/webauthn/register/start", func(r *web.Request) *web.Response {
+			Web: func(route *routing.Router, _ *config.Config) {
+				route.Post("/webauthn/register/start", func(r *web.Request) *web.Response {
 					// Replace with the authenticated account's stable WebAuthn UUID.
 					userID := uuid.New()
 					start, err := laravelwebauthn.From(r).BeginRegistration(userID, "alice", "Alice", nil)
 					if err != nil {
 						return laravelwebauthn.ErrorResponse(err)
 					}
+					r.Session().Put("webauthn_register_challenge", start.ChallengeID.Value())
 					return laravelwebauthn.ChallengeJSONResponse(start)
 				})
-				webauthnRoutes.Post("/webauthn/register/finish", func(r *web.Request) *web.Response {
+				route.Post("/webauthn/register/finish", func(r *web.Request) *web.Response {
 					payload, problem := laravelwebauthn.ReadRequestJSON[finishRegistrationRequest](r)
 					if problem != nil {
 						return problem
 					}
-					registered, err := laravelwebauthn.From(r).FinishRegistration(payload.ChallengeID, payload.Credential)
+					expected, ok := r.Session().Pull[string]("webauthn_register_challenge")
+					sessionID, err := webauthn.ParseChallengeID(expected)
+					if !ok || err != nil || sessionID != payload.ChallengeID {
+						return laravelwebauthn.ErrorResponse(webauthn.ErrChallengeNotFound)
+					}
+					registered, err := laravelwebauthn.From(r).FinishRegistration(sessionID, payload.Credential)
 					if err != nil {
 						return laravelwebauthn.ErrorResponse(err)
 					}
@@ -83,6 +89,8 @@ func appOptions() laravel.Options {
 	}
 }
 ```
+
+For stateless API routes outside Laravel's `Web` group, attach `route.Middleware(laravelwebauthn.Middleware())` directly.
 
 ## Environment variables
 
@@ -98,6 +106,7 @@ func appOptions() laravel.Options {
 | `WEBAUTHN_CHALLENGE_TTL` | `300s` | Challenge lifetime (`30s` to `900s`, Go duration or integer seconds) |
 | `WEBAUTHN_MAX_PENDING_CHALLENGES` | `10000` | Built-in `MemoryChallengeStore` capacity (`1` to `1000000`) |
 | `WEBAUTHN_MAX_BODY_BYTES` | `65536` | Default inclusive JSON body limit in bytes for `Middleware` and `ReadRequestJSON` |
+| `WEBAUTHN_WEB_PATHS` | empty | Comma-separated `Web` route path patterns bounded before `ValidateCSRFToken` (for example `/webauthn/*`) |
 
 ## Local development on `localhost`
 

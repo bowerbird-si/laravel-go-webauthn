@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/go-webauthn/webauthn/protocol"
+	"github.com/go-webauthn/webauthn/protocol/webauthncbor"
 	"github.com/google/uuid"
 
 	"github.com/bowerbird-si/laravel-go-webauthn"
@@ -872,5 +873,267 @@ func TestCrossCeremonyChallengeTakeConsumesAndReturnsNotFound(t *testing.T) {
 	}
 	if _, err := svc.FinishRegistration(start.ChallengeID, testauth.New(1).Register(start.Options)); !errors.Is(err, webauthn.ErrChallengeNotFound) {
 		t.Fatalf("subsequent FinishRegistration = %v, want ErrChallengeNotFound", err)
+	}
+}
+
+func TestRegistrationRejectsMalformedCOSEPublicKey(t *testing.T) {
+	svc := mustService(t)
+	marshalCBOR := func(v any) []byte {
+		b, err := webauthncbor.Marshal(v)
+		if err != nil {
+			t.Fatalf("marshal CBOR: %v", err)
+		}
+		return b
+	}
+
+	cases := []struct {
+		name string
+		key  []byte
+	}{
+		{
+			name: "ES256 missing x and y coordinates",
+			key:  marshalCBOR(map[int]any{1: 2, 3: -7, -1: 1}),
+		},
+		{
+			name: "ES256 invalid curve point length",
+			key:  marshalCBOR(map[int]any{1: 2, 3: -7, -1: 1, -2: []byte{1, 2, 3}, -3: []byte{4, 5, 6}}),
+		},
+		{
+			name: "ES256 point not on P-256 curve",
+			key:  marshalCBOR(map[int]any{1: 2, 3: -7, -1: 1, -2: bytes.Repeat([]byte{0xff}, 32), -3: bytes.Repeat([]byte{0xff}, 32)}),
+		},
+		{
+			name: "unsupported key type with offered alg",
+			key:  marshalCBOR(map[int]any{1: 99, 3: -7}),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			start, err := svc.BeginRegistration(uuid.New(), "alice", "Alice", nil)
+			if err != nil {
+				t.Fatalf("BeginRegistration: %v", err)
+			}
+			bad := testauth.New(1).RegisterWith(start.Options, func(d *testauth.CeremonyData) {
+				d.RawCOSEKey = tc.key
+			})
+			if _, err := svc.FinishRegistration(start.ChallengeID, bad); !errors.Is(err, webauthn.ErrVerificationFailed) {
+				t.Fatalf("FinishRegistration(%s) = %v, want ErrVerificationFailed", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestStatelessOptionsDoNotShareMutableState(t *testing.T) {
+	svc := mustService(t)
+	auth := testauth.New(1)
+	enrolled := enroll(t, svc, auth)
+
+	// Registration: mutating returned Parameters and CredentialExcludeList must not alter RegistrationState.
+	regOpts, regState, err := svc.StartRegistrationStateless(enrolled.UserID, "alice", "Alice", [][]byte{enrolled.Passkey.CredID()})
+	if err != nil {
+		t.Fatalf("StartRegistrationStateless: %v", err)
+	}
+	beforeReg, err := json.Marshal(regState)
+	if err != nil {
+		t.Fatalf("marshal regState before: %v", err)
+	}
+	regOpts.Response.Parameters[0].Algorithm = -99999
+	regOpts.Response.CredentialExcludeList[0].CredentialID[0] ^= 0xff
+	afterReg, err := json.Marshal(regState)
+	if err != nil {
+		t.Fatalf("marshal regState after: %v", err)
+	}
+	if !bytes.Equal(beforeReg, afterReg) {
+		t.Fatal("mutating RegistrationStart options mutated RegistrationState")
+	}
+
+	// Verify exclusion still rejects the original credential ID despite option mutation.
+	if _, err := svc.VerifyRegistrationStateless(auth.Register(regOpts), regState); !errors.Is(err, webauthn.ErrVerificationFailed) {
+		t.Fatalf("expected excluded credential to remain rejected, got %v", err)
+	}
+
+	// Targeted authentication: mutating AllowedCredentials must not alter AuthenticationState.
+	authOpts, authState, err := svc.StartAuthenticationStateless([]webauthn.Passkey{enrolled.Passkey})
+	if err != nil {
+		t.Fatalf("StartAuthenticationStateless: %v", err)
+	}
+	beforeAuth, err := json.Marshal(authState)
+	if err != nil {
+		t.Fatalf("marshal authState before: %v", err)
+	}
+	authOpts.Response.AllowedCredentials[0].CredentialID[0] ^= 0xff
+	afterAuth, err := json.Marshal(authState)
+	if err != nil {
+		t.Fatalf("marshal authState after: %v", err)
+	}
+	if !bytes.Equal(beforeAuth, afterAuth) {
+		t.Fatal("mutating AuthenticationStart options mutated AuthenticationState")
+	}
+
+	uid := enrolled.UserID
+	if _, err := svc.VerifyAuthenticationStateless(&uid, auth.Assertion(authOpts, 1), authState); err != nil {
+		t.Fatalf("VerifyAuthenticationStateless after option mutation: %v", err)
+	}
+}
+
+func TestStructuredLoggingRedactsStartAndStoredRecords(t *testing.T) {
+	store := webauthn.NewMemoryChallengeStore(4)
+	cfg, err := testauth.DefaultConfig()
+	if err != nil {
+		t.Fatalf("DefaultConfig: %v", err)
+	}
+	svc, err := webauthn.NewService(cfg, webauthn.WithStore(store), webauthn.WithClock(func() uint64 { return 100 }))
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	auth := testauth.New(1)
+	regStart, err := svc.BeginRegistration(uuid.New(), "alice", "Alice", nil)
+	if err != nil {
+		t.Fatalf("BeginRegistration: %v", err)
+	}
+	storedReg, ok, err := store.TakeRegistration(regStart.ChallengeID)
+	if err != nil || !ok {
+		t.Fatalf("TakeRegistration = (%v, %v)", ok, err)
+	}
+	// Complete registration via stateless to get a passkey for auth records.
+	passkey, err := svc.VerifyRegistrationStateless(auth.Register(regStart.Options), storedReg.State)
+	if err != nil {
+		t.Fatalf("VerifyRegistrationStateless: %v", err)
+	}
+	authStart, err := svc.BeginAuthentication(storedReg.UserID, []webauthn.Passkey{passkey})
+	if err != nil {
+		t.Fatalf("BeginAuthentication: %v", err)
+	}
+	storedAuth, ok, err := store.TakeAuthentication(authStart.ChallengeID)
+	if err != nil || !ok {
+		t.Fatalf("TakeAuthentication = (%v, %v)", ok, err)
+	}
+	discStart, err := svc.BeginDiscoverableAuthentication()
+	if err != nil {
+		t.Fatalf("BeginDiscoverableAuthentication: %v", err)
+	}
+	storedDisc, ok, err := store.TakeDiscoverable(discStart.ChallengeID)
+	if err != nil || !ok {
+		t.Fatalf("TakeDiscoverable = (%v, %v)", ok, err)
+	}
+
+	secrets := []string{
+		regStart.ChallengeID.Value(),
+		regStart.Options.Response.Challenge.String(),
+		authStart.ChallengeID.Value(),
+		authStart.Options.Response.Challenge.String(),
+		discStart.ChallengeID.Value(),
+		discStart.Options.Response.Challenge.String(),
+	}
+
+	for _, tc := range []struct {
+		name    string
+		handler func(*bytes.Buffer) slog.Handler
+	}{
+		{"TextHandler", func(b *bytes.Buffer) slog.Handler { return slog.NewTextHandler(b, nil) }},
+		{"JSONHandler", func(b *bytes.Buffer) slog.Handler { return slog.NewJSONHandler(b, nil) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			logger := slog.New(tc.handler(&buf))
+			logger.Info("webauthn",
+				"reg_start", regStart,
+				"auth_start", authStart,
+				"disc_start", discStart,
+				"stored_reg", storedReg,
+				"stored_auth", storedAuth,
+				"stored_disc", storedDisc,
+			)
+			out := buf.String()
+			for _, secret := range secrets {
+				if secret == "" {
+					t.Fatal("empty secret in test")
+				}
+				if strings.Contains(out, secret) {
+					t.Fatalf("%s leaked secret %q in %s", tc.name, secret, out)
+				}
+			}
+		})
+	}
+
+	// Explicit JSON marshaling for transport and persistence remains intact.
+	regWire, err := json.Marshal(regStart)
+	if err != nil || !strings.Contains(string(regWire), regStart.ChallengeID.Value()) {
+		t.Fatalf("json.Marshal(RegistrationStart) failed or omitted challenge_id: %v", err)
+	}
+	storedWire, err := json.Marshal(storedReg)
+	if err != nil || !strings.Contains(string(storedWire), regStart.Options.Response.Challenge.String()) {
+		t.Fatalf("json.Marshal(StoredRegistration) failed or omitted challenge: %v", err)
+	}
+}
+
+func TestRejectsCrossOriginNullAndEmptyUserHandle(t *testing.T) {
+	svc := mustService(t)
+	auth := testauth.New(1)
+
+	// crossOrigin: null rejected on registration.
+	regStart, err := svc.BeginRegistration(uuid.New(), "alice", "Alice", nil)
+	if err != nil {
+		t.Fatalf("BeginRegistration: %v", err)
+	}
+	badReg := auth.RegisterWith(regStart.Options, func(d *testauth.CeremonyData) {
+		ch := base64.RawURLEncoding.EncodeToString(d.Challenge)
+		d.RawClientData = []byte(fmt.Sprintf(`{"type":"webauthn.create","challenge":%q,"origin":%q,"crossOrigin":null}`, ch, d.Origin))
+	})
+	if _, err := svc.FinishRegistration(regStart.ChallengeID, badReg); !errors.Is(err, webauthn.ErrVerificationFailed) {
+		t.Fatalf("registration crossOrigin:null = %v, want ErrVerificationFailed", err)
+	}
+
+	enrolled := enroll(t, svc, auth)
+
+	// crossOrigin: null rejected on authentication.
+	authStart, err := svc.BeginAuthentication(enrolled.UserID, []webauthn.Passkey{enrolled.Passkey})
+	if err != nil {
+		t.Fatalf("BeginAuthentication: %v", err)
+	}
+	badAuth := auth.AssertionWith(authStart.Options, 1, func(d *testauth.CeremonyData) {
+		ch := base64.RawURLEncoding.EncodeToString(d.Challenge)
+		d.RawClientData = []byte(fmt.Sprintf(`{"type":"webauthn.get","challenge":%q,"origin":%q,"crossOrigin":null}`, ch, d.Origin))
+	})
+	if _, err := svc.FinishAuthentication(authStart.ChallengeID, badAuth); !errors.Is(err, webauthn.ErrVerificationFailed) {
+		t.Fatalf("authentication crossOrigin:null = %v, want ErrVerificationFailed", err)
+	}
+
+	// Present empty string "" userHandle rejected on targeted auth with expected userID.
+	authStart, err = svc.BeginAuthentication(enrolled.UserID, []webauthn.Passkey{enrolled.Passkey})
+	if err != nil {
+		t.Fatalf("BeginAuthentication(empty handle): %v", err)
+	}
+	var doc map[string]any
+	_ = json.Unmarshal(auth.Assertion(authStart.Options, 1), &doc)
+	doc["response"].(map[string]any)["userHandle"] = ""
+	emptyHandleRaw, _ := json.Marshal(doc)
+	if _, err := svc.FinishAuthentication(authStart.ChallengeID, emptyHandleRaw); !errors.Is(err, webauthn.ErrVerificationFailed) {
+		t.Fatalf("targeted empty userHandle = %v, want ErrVerificationFailed", err)
+	}
+
+	// Omitted userHandle and null userHandle remain accepted on targeted auth.
+	for _, tc := range []struct {
+		name   string
+		mutate func(resp map[string]any)
+	}{
+		{"omitted", func(resp map[string]any) { delete(resp, "userHandle") }},
+		{"null", func(resp map[string]any) { resp["userHandle"] = nil }},
+	} {
+		t.Run("userHandle/"+tc.name, func(t *testing.T) {
+			s, err := svc.BeginAuthentication(enrolled.UserID, []webauthn.Passkey{enrolled.Passkey})
+			if err != nil {
+				t.Fatalf("BeginAuthentication: %v", err)
+			}
+			var d map[string]any
+			_ = json.Unmarshal(auth.Assertion(s.Options, 2), &d)
+			tc.mutate(d["response"].(map[string]any))
+			raw, _ := json.Marshal(d)
+			if _, err := svc.FinishAuthentication(s.ChallengeID, raw); err != nil {
+				t.Fatalf("targeted %s userHandle: %v", tc.name, err)
+			}
+		})
 	}
 }

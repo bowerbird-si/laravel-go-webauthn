@@ -1,6 +1,7 @@
 package webauthn_test
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"math"
@@ -20,15 +21,24 @@ const (
 )
 
 func FuzzFinishRegistration(f *testing.F) {
-	svc, err := testauth.DefaultService()
+	cfg, err := testauth.DefaultConfig()
 	if err != nil {
-		f.Fatalf("DefaultService: %v", err)
+		f.Fatalf("DefaultConfig: %v", err)
 	}
-	start, err := svc.BeginRegistration(uuid.New(), "alice", "Alice", nil)
+	baseSvc, err := webauthn.NewService(cfg, webauthn.WithClock(func() uint64 { return 100 }))
 	if err != nil {
-		f.Fatalf("BeginRegistration: %v", err)
+		f.Fatalf("NewService: %v", err)
 	}
-	validReg := testauth.New(1).Register(start.Options)
+	userID := uuid.MustParse("11111111-2222-3333-4444-555555555555")
+	regOpts, fixedState, err := baseSvc.StartRegistrationStateless(userID, "alice", "Alice", nil)
+	if err != nil {
+		f.Fatalf("StartRegistrationStateless: %v", err)
+	}
+	validReg := testauth.New(1).Register(regOpts)
+	cid, err := webauthn.ParseChallengeID(fuzzFirstID)
+	if err != nil {
+		f.Fatalf("ParseChallengeID: %v", err)
+	}
 
 	f.Add(validReg)
 	f.Add([]byte(`{}`))
@@ -38,75 +48,116 @@ func FuzzFinishRegistration(f *testing.F) {
 	f.Add([]byte(``))
 
 	f.Fuzz(func(t *testing.T, data []byte) {
-		regStart, err := svc.BeginRegistration(uuid.New(), "alice", "Alice", nil)
+		store := webauthn.NewMemoryChallengeStore(2)
+		svc, err := webauthn.NewService(cfg, webauthn.WithStore(store), webauthn.WithClock(func() uint64 { return 100 }))
 		if err != nil {
-			t.Fatalf("BeginRegistration: %v", err)
+			t.Fatalf("NewService: %v", err)
 		}
-		_, statelessErr := svc.VerifyRegistrationStateless(data, webauthn.RegistrationState{})
-		if statelessErr == nil {
-			t.Fatal("zero RegistrationState must never verify")
+		if err := store.InsertRegistration(cid, webauthn.StoredRegistration{
+			UserID:            userID,
+			State:             fixedState,
+			ExpiresAtUnixSecs: 400,
+		}, 100); err != nil {
+			t.Fatalf("InsertRegistration: %v", err)
 		}
-		_, err1 := svc.FinishRegistration(regStart.ChallengeID, data)
-		_, err2 := svc.FinishRegistration(regStart.ChallengeID, data)
-		if !errors.Is(err2, webauthn.ErrChallengeNotFound) {
-			t.Fatalf("immediate replay err = %v, want ErrChallengeNotFound (first err=%v)", err2, err1)
+
+		// Compare stateful and stateless verification against the identical pending state.
+		_, statelessErr := svc.VerifyRegistrationStateless(data, fixedState)
+		_, statefulErr := svc.FinishRegistration(cid, data)
+		if (statelessErr == nil) != (statefulErr == nil) {
+			t.Fatalf("parity mismatch: stateless=%v stateful=%v", statelessErr, statefulErr)
+		}
+		if _, replayErr := svc.FinishRegistration(cid, data); !errors.Is(replayErr, webauthn.ErrChallengeNotFound) {
+			t.Fatalf("immediate replay err = %v, want ErrChallengeNotFound", replayErr)
 		}
 	})
 }
 
 func FuzzFinishAuthentication(f *testing.F) {
-	svc, err := testauth.DefaultService()
+	cfg, err := testauth.DefaultConfig()
 	if err != nil {
-		f.Fatalf("DefaultService: %v", err)
+		f.Fatalf("DefaultConfig: %v", err)
+	}
+	baseSvc, err := webauthn.NewService(cfg, webauthn.WithClock(func() uint64 { return 100 }))
+	if err != nil {
+		f.Fatalf("NewService: %v", err)
 	}
 	auth := testauth.New(1)
-	regStart, err := svc.BeginRegistration(uuid.New(), "alice", "Alice", nil)
+	userID := uuid.MustParse("11111111-2222-3333-4444-555555555555")
+	regOpts, regState, err := baseSvc.StartRegistrationStateless(userID, "alice", "Alice", nil)
 	if err != nil {
-		f.Fatalf("BeginRegistration: %v", err)
+		f.Fatalf("StartRegistrationStateless: %v", err)
 	}
-	enrolled, err := svc.FinishRegistration(regStart.ChallengeID, auth.Register(regStart.Options))
+	passkey, err := baseSvc.VerifyRegistrationStateless(auth.Register(regOpts), regState)
 	if err != nil {
-		f.Fatalf("FinishRegistration: %v", err)
+		f.Fatalf("VerifyRegistrationStateless: %v", err)
 	}
-	authStart, err := svc.BeginAuthentication(enrolled.UserID, []webauthn.Passkey{enrolled.Passkey})
-	if err != nil {
-		f.Fatalf("BeginAuthentication: %v", err)
-	}
-	validAuth := auth.Assertion(authStart.Options, 1)
 
-	f.Add(validAuth)
+	authOpts, fixedAuthState, err := baseSvc.StartAuthenticationStateless([]webauthn.Passkey{passkey})
+	if err != nil {
+		f.Fatalf("StartAuthenticationStateless: %v", err)
+	}
+	discOpts, fixedDiscState, err := baseSvc.StartDiscoverableStateless()
+	if err != nil {
+		f.Fatalf("StartDiscoverableStateless: %v", err)
+	}
+	validTargeted := auth.Assertion(authOpts, 1)
+	validDisc := auth.Assertion(discOpts, 2)
+	cidA, _ := webauthn.ParseChallengeID(fuzzFirstID)
+	cidD, _ := webauthn.ParseChallengeID(fuzzSecondID)
+
+	f.Add(validTargeted)
+	f.Add(validDisc)
 	f.Add([]byte(`{}`))
 	f.Add([]byte(`{"type":"public-key","id":"AAAA","rawId":"AAAA","response":{"clientDataJSON":"e30"}}`))
-	f.Add([]byte(`{"type":"invalid"}`))
 	f.Add([]byte(`not json`))
 	f.Add([]byte(``))
 
 	f.Fuzz(func(t *testing.T, data []byte) {
+		store := webauthn.NewMemoryChallengeStore(4)
+		svc, err := webauthn.NewService(cfg, webauthn.WithStore(store), webauthn.WithClock(func() uint64 { return 100 }))
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+
 		_, _, _ = svc.IdentifyDiscoverable(data)
 
-		tStart, err := svc.BeginAuthentication(enrolled.UserID, []webauthn.Passkey{enrolled.Passkey})
-		if err != nil {
-			t.Fatalf("BeginAuthentication: %v", err)
+		if err := store.InsertAuthentication(cidA, webauthn.StoredAuthentication{
+			UserID:            userID,
+			State:             fixedAuthState,
+			ExpiresAtUnixSecs: 400,
+		}, 100); err != nil {
+			t.Fatalf("InsertAuthentication: %v", err)
 		}
-		_, _ = svc.FinishAuthentication(tStart.ChallengeID, data)
-		if _, err := svc.FinishAuthentication(tStart.ChallengeID, data); !errors.Is(err, webauthn.ErrChallengeNotFound) {
-			t.Fatalf("targeted replay err = %v, want ErrChallengeNotFound", err)
+		uid := userID
+		_, statelessAuthErr := svc.VerifyAuthenticationStateless(&uid, data, fixedAuthState)
+		_, statefulAuthErr := svc.FinishAuthentication(cidA, data)
+		if (statelessAuthErr == nil) != (statefulAuthErr == nil) {
+			t.Fatalf("targeted parity mismatch: stateless=%v stateful=%v", statelessAuthErr, statefulAuthErr)
+		}
+		if _, replayErr := svc.FinishAuthentication(cidA, data); !errors.Is(replayErr, webauthn.ErrChallengeNotFound) {
+			t.Fatalf("targeted replay err = %v, want ErrChallengeNotFound", replayErr)
 		}
 
-		dStart, err := svc.BeginDiscoverableAuthentication()
-		if err != nil {
-			t.Fatalf("BeginDiscoverableAuthentication: %v", err)
+		if err := store.InsertDiscoverable(cidD, webauthn.StoredDiscoverableAuthentication{
+			State:             fixedDiscState,
+			ExpiresAtUnixSecs: 400,
+		}, 100); err != nil {
+			t.Fatalf("InsertDiscoverable: %v", err)
 		}
-		_, _ = svc.FinishDiscoverableAuthentication(dStart.ChallengeID, data, func(user uuid.UUID, cred []byte) (webauthn.Passkey, bool) {
-			if user == enrolled.UserID {
-				return enrolled.Passkey.Clone(), true
+		lookup := func(user uuid.UUID, cred []byte) (webauthn.Passkey, bool) {
+			if user == userID && bytes.Equal(cred, passkey.CredID()) {
+				return passkey.Clone(), true
 			}
 			return webauthn.Passkey{}, false
-		})
-		if _, err := svc.FinishDiscoverableAuthentication(dStart.ChallengeID, data, func(uuid.UUID, []byte) (webauthn.Passkey, bool) {
-			return enrolled.Passkey.Clone(), true
-		}); !errors.Is(err, webauthn.ErrChallengeNotFound) {
-			t.Fatalf("discoverable replay err = %v, want ErrChallengeNotFound", err)
+		}
+		_, statelessDiscErr := svc.VerifyDiscoverableStateless(data, fixedDiscState, lookup)
+		_, statefulDiscErr := svc.FinishDiscoverableAuthentication(cidD, data, lookup)
+		if (statelessDiscErr == nil) != (statefulDiscErr == nil) {
+			t.Fatalf("discoverable parity mismatch: stateless=%v stateful=%v", statelessDiscErr, statefulDiscErr)
+		}
+		if _, replayErr := svc.FinishDiscoverableAuthentication(cidD, data, lookup); !errors.Is(replayErr, webauthn.ErrChallengeNotFound) {
+			t.Fatalf("discoverable replay err = %v, want ErrChallengeNotFound", replayErr)
 		}
 	})
 }
@@ -166,6 +217,18 @@ func FuzzChallengeStoreAndConfig(f *testing.F) {
 		second := secondDefault
 		if first.Value() == fuzzSecondID {
 			second = firstDefault
+		}
+
+		// Verify duplicate-ID overwrite rejection when store has spare capacity.
+		if expires > now {
+			dupStore := webauthn.NewMemoryChallengeStore(2)
+			rec := webauthn.StoredRegistration{UserID: uuid.Nil, State: regState, ExpiresAtUnixSecs: expires}
+			if err := dupStore.InsertRegistration(first, rec, now); err != nil {
+				t.Fatalf("dupStore first insert: %v", err)
+			}
+			if err := dupStore.InsertRegistration(first, rec, now); !errors.Is(err, webauthn.ErrChallengeStoreUnavailable) {
+				t.Fatalf("dupStore overwrite = %v, want ErrChallengeStoreUnavailable", err)
+			}
 		}
 
 		store := webauthn.NewMemoryChallengeStore(1)

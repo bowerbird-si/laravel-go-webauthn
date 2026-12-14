@@ -60,11 +60,12 @@ The same code is in [`example_test.go`](example_test.go); CI compiles and runs i
 
 ## Differences from the Rust package
 
-This module mirrors the security contract, JSON wire shapes, error strings, and HTTP status mappings of [`bowerbird-si/laravel-rust-webauthn`](https://github.com/bowerbird-si/laravel-rust-webauthn) while using idiomatic Go patterns:
+This module mirrors the security contract, shared start JSON envelope (`challenge_id`, `options`, `expires_at`), error strings, and HTTP status/problem JSON mappings of [`bowerbird-si/laravel-rust-webauthn`](https://github.com/bowerbird-si/laravel-rust-webauthn) while using idiomatic Go patterns:
 
-- Backed by `github.com/go-webauthn/webauthn` v0.18.2 (BSD-3-Clause) instead of `webauthn-rs` 0.6 (MPL-2.0), with fail-closed counter monotonicity and server-side `excludeCredentials` enforcement in `Service`.
+- Backed by `github.com/go-webauthn/webauthn` v0.18.2 (BSD-3-Clause) instead of `webauthn-rs` 0.6 (MPL-2.0), with fail-closed key-specific COSE validation on registration, monotonic counter enforcement, and server-side `excludeCredentials` checks in `Service`.
+- Follows W3C WebAuthn Level 3 by rejecting `BackupEligible` flag changes during authentication (whereas `webauthn-rs` allows `false -> true`), and persists engine-specific `Passkey` and stateless state JSON schemas (not JSON-interchangeable with Rust).
 - Split into a framework-free root package (`webauthn`, `GOARCH=386`-compatible) and a Laravel for Go 0.3 subpackage (`laravelwebauthn`) instead of a Cargo feature flag.
-- Uses `laravelwebauthn.Middleware` ahead of Laravel for Go's automatic `ParseInput`, reads `WEBAUTHN_*` environment variables, and refuses `AllowInsecureLocalhost` in `APP_ENV=production`.
+- Uses `Config.WebPaths` / `MiddlewareForPaths` (prepended ahead of `ValidateCSRFToken` on Web routes), `Middleware` (API routes), and `ObserveTrailers` (for undeclared HTTP/1.1 trailers), reads `WEBAUTHN_*` environment variables, and refuses `AllowInsecureLocalhost` in `APP_ENV=production`.
 - Accepts raw browser credential JSON (`[]byte` / `json.RawMessage`), exposes Go sentinel errors (`webauthn.Err*`), and returns `(changed, matched)` from `VerifiedAssertion.ApplyTo`.
 
 See [Differences from the Rust package](https://oss.bowerbird.si/go-webauthn/docs/differences-from-rust/) for the full comparison table.
@@ -87,7 +88,7 @@ See [Differences from the Rust package](https://oss.bowerbird.si/go-webauthn/doc
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-30 tests · 4 fuzz targets (counted by `kit readme`)
+39 tests · 4 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->
