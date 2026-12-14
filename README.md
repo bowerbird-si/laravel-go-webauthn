@@ -45,10 +45,13 @@ See the [guide](https://github.com/bowerbird-si/laravel-go-webauthn/blob/main/do
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-2 tests (counted by `kit readme`)
+22 tests · 3 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->
+## Related packages
+
+- [`laravel-rust-webauthn`](https://github.com/bowerbird-si/laravel-rust-webauthn): the Rust version of this package.
 <!-- /kit:related -->
 
 ## Contributing
