@@ -10,7 +10,7 @@ toolchain go1.27.5
 require (
 	github.com/go-webauthn/webauthn v0.18.2
 	github.com/google/uuid v1.6.0
-	go.laravel.com v0.3.0
+	go.laravel.com v0.4.0
 )
 
 require (
