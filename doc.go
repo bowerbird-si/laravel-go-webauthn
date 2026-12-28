@@ -17,7 +17,7 @@
 // verification and atomic persistence of credential updates.
 //
 // This root package is framework-free and has no dependency on go.laravel.com.
-// For Laravel for Go 0.3 integration, see subpackage laravelwebauthn.
+// For Laravel for Go v0.7.0 integration, see subpackage laravelwebauthn.
 //
 // Community package, not affiliated with Laravel.
 package webauthn

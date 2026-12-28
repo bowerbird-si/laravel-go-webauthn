@@ -1,5 +1,5 @@
 tagline = "W3C WebAuthn and FIDO2 passkey registration and authentication backed by go-webauthn for Laravel for Go."
-lead = "Verifies passkey registrations and COSE authentication assertions with fail-closed monotonic signature counters, strict same-origin checks, atomic single-use challenge storage, and bounded Laravel for Go 0.3 HTTP middleware."
+lead = "Verifies passkey registrations and COSE authentication assertions with fail-closed monotonic signature counters, strict same-origin checks, atomic single-use challenge storage, and bounded Laravel for Go v0.7.0 HTTP middleware."
 install = "go get github.com/bowerbird-si/laravel-go-webauthn"
 
 [[feature]]

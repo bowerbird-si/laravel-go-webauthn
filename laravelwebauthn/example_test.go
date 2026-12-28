@@ -18,7 +18,7 @@ type finishRegistrationRequest struct {
 	Credential  json.RawMessage      `json:"credential"`
 }
 
-// Example demonstrates registering laravelwebauthn on a Laravel for Go 0.3
+// Example demonstrates registering laravelwebauthn on a Laravel for Go v0.7.0
 // application on Web routes with Config.WebPaths bounding bodies before CSRF
 // input parsing and binding ChallengeID to the authenticated browser session.
 func Example() {

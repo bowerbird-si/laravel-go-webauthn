@@ -2,7 +2,7 @@
 
 W3C WebAuthn and FIDO2 passkey registration and authentication for Laravel for Go and standalone Go services, backed by `github.com/go-webauthn/webauthn`.
 
-It validates registration challenges, origins, relying-party ID hashes, UP/UV flags, credential exclusion lists, same-origin policy (`crossOrigin` / `topOrigin`), and COSE public keys (`attestation: none` by default), verifies COSE assertion signatures with fail-closed monotonic signature counter enforcement, and ships a framework-free core package (`webauthn`) plus a Laravel for Go 0.3 adapter (`laravelwebauthn`).
+It validates registration challenges, origins, relying-party ID hashes, UP/UV flags, credential exclusion lists, same-origin policy (`crossOrigin` / `topOrigin`), and COSE public keys (`attestation: none` by default), verifies COSE assertion signatures with fail-closed monotonic signature counter enforcement, and ships a framework-free core package (`webauthn`) plus a Laravel for Go v0.7.0 adapter (`laravelwebauthn`).
 
 | If you want to… | Read |
 | --- | --- |

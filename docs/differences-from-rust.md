@@ -2,7 +2,7 @@
 
 Summary of deliberate API and implementation differences between `laravel-go-webauthn` and its Rust twin `laravel-rust-webauthn`.
 
-`laravel-go-webauthn` mirrors the security contract, shared start JSON envelope (`challenge_id`, `options`, `expires_at`), error strings, and HTTP status/problem JSON responses of [`bowerbird-si/laravel-rust-webauthn`](https://github.com/bowerbird-si/laravel-rust-webauthn) v0.1.0 while adopting idiomatic Go and Laravel for Go 0.3 patterns.
+`laravel-go-webauthn` mirrors the security contract, shared start JSON envelope (`challenge_id`, `options`, `expires_at`), error strings, and HTTP status/problem JSON responses of [`bowerbird-si/laravel-rust-webauthn`](https://github.com/bowerbird-si/laravel-rust-webauthn) v0.1.0 while adopting idiomatic Go and Laravel for Go v0.7.0 patterns.
 
 | Area | Rust (`laravel-rust-webauthn`) | Go (`laravel-go-webauthn`) | Reason |
 | --- | --- | --- | --- |

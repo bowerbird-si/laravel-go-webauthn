@@ -5,7 +5,7 @@ Install `laravel-go-webauthn`, register `laravelwebauthn.New()`, and wire bounde
 ## Prerequisites
 
 - Go **1.27** or newer
-- A Laravel for Go (`go.laravel.com` v0.3) application for the `laravelwebauthn` adapter, or any Go service when importing the framework-free root package `webauthn` directly
+- A Laravel for Go (`go.laravel.com` v0.7.0) application for the `laravelwebauthn` adapter, or any Go service when importing the framework-free root package `webauthn` directly
 
 ## Install
 

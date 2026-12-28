@@ -54,7 +54,7 @@ func Example() {
 }
 ```
 
-The same code is in [`example_test.go`](example_test.go); CI compiles and runs it. For Laravel for Go 0.3 route registration, bounded request middleware (`laravelwebauthn.Middleware`), and `WEBAUTHN_*` environment configuration, see [`laravelwebauthn/example_test.go`](laravelwebauthn/example_test.go) and [Getting started](https://oss.bowerbird.si/go-webauthn/docs/getting-started/).
+The same code is in [`example_test.go`](example_test.go); CI compiles and runs it. For Laravel for Go v0.7.0 route registration, bounded request middleware (`laravelwebauthn.Middleware`), and `WEBAUTHN_*` environment configuration, see [`laravelwebauthn/example_test.go`](laravelwebauthn/example_test.go) and [Getting started](https://oss.bowerbird.si/go-webauthn/docs/getting-started/).
 
 > **Production note:** Before deploying, authenticate registration endpoints, bind `challenge_id` to the initiating browser session, use a shared atomic `ChallengeStore` across multiple processes, and persist passkeys and updated counters in a database transaction; see [Security](https://oss.bowerbird.si/go-webauthn/docs/security/).
 
@@ -64,7 +64,7 @@ This module mirrors the security contract, shared start JSON envelope (`challeng
 
 - Backed by `github.com/go-webauthn/webauthn` v0.18.2 (BSD-3-Clause) instead of `webauthn-rs` 0.6 (MPL-2.0), with fail-closed key-specific COSE validation on registration, monotonic counter enforcement, and server-side `excludeCredentials` checks in `Service`.
 - Follows W3C WebAuthn Level 3 by rejecting `BackupEligible` flag changes during authentication (whereas `webauthn-rs` allows `false -> true`), and persists engine-specific `Passkey` and stateless state JSON schemas (not JSON-interchangeable with Rust).
-- Split into a framework-free root package (`webauthn`, `GOARCH=386`-compatible) and a Laravel for Go 0.3 subpackage (`laravelwebauthn`) instead of a Cargo feature flag.
+- Split into a framework-free root package (`webauthn`, `GOARCH=386`-compatible) and a Laravel for Go v0.7.0 subpackage (`laravelwebauthn`) instead of a Cargo feature flag.
 - Uses `Config.WebPaths` / `MiddlewareForPaths` (prepended ahead of `ValidateCSRFToken` on Web routes), `Middleware` (API routes), and `ObserveTrailers` (for undeclared HTTP/1.1 trailers), reads `WEBAUTHN_*` environment variables, and refuses `AllowInsecureLocalhost` in `APP_ENV=production`.
 - Accepts raw browser credential JSON (`[]byte` / `json.RawMessage`), exposes Go sentinel errors (`webauthn.Err*`), and returns `(changed, matched)` from `VerifiedAssertion.ApplyTo`.
 
@@ -72,7 +72,7 @@ See [Differences from the Rust package](https://oss.bowerbird.si/go-webauthn/doc
 
 ## Documentation
 
-- [Getting started](https://oss.bowerbird.si/go-webauthn/docs/getting-started/) — installation, environment variables, relying-party setup, and Laravel for Go 0.3 routes
+- [Getting started](https://oss.bowerbird.si/go-webauthn/docs/getting-started/) — installation, environment variables, relying-party setup, and Laravel for Go v0.7.0 routes
 - [Cookbook](https://oss.bowerbird.si/go-webauthn/docs/cookbook/) — known-user login, discoverable passkeys, stateless ceremonies, custom body caps, and standalone usage
 - [Differences from the Rust package](https://oss.bowerbird.si/go-webauthn/docs/differences-from-rust/) — full API and behaviour comparison with `laravel-rust-webauthn`
 - [Security](https://oss.bowerbird.si/go-webauthn/docs/security/) — trust boundaries, session binding, counter updates, and multi-process stores
@@ -84,7 +84,7 @@ See [Differences from the Rust package](https://oss.bowerbird.si/go-webauthn/doc
 <!-- kit:compatibility -->
 | Module | Framework | Lowest supported | Latest tested | Go |
 | --- | --- | --- | --- | --- |
-| `github.com/bowerbird-si/laravel-go-webauthn` | `go.laravel.com` v0.4.0 | v0.4.0 | v0.4.0 | 1.27 |
+| `github.com/bowerbird-si/laravel-go-webauthn` | `go.laravel.com` v0.7.0 | v0.7.0 | v0.7.0 | 1.27 |
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
